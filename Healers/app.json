@@ -3,7 +3,7 @@
     "name": "Healers",
     "slug": "healers",
     "owner": "healers1",
-    "version": "1.0.0",
+    "version": "1.0.1",
     "orientation": "portrait",
     "icon": "./assets/ic_launcher_foreground.png",
     "userInterfaceStyle": "light",
@@ -25,6 +25,9 @@
         "backgroundColor": "#101C36"
       },
       "permissions": [
+        "android.permission.CAMERA",
+        "android.permission.RECORD_AUDIO",
+        "android.permission.POST_NOTIFICATIONS",
         "android.permission.CAMERA",
         "android.permission.RECORD_AUDIO",
         "android.permission.POST_NOTIFICATIONS"
@@ -49,7 +52,6 @@
           "recordAudioAndroid": true
         }
       ],
-     
       [
         "expo-image-picker",
         {
@@ -94,6 +96,12 @@
       "eas": {
         "projectId": "30c2229d-af99-462b-9138-6876e5234e31"
       }
+    },
+    "runtimeVersion": {
+      "policy": "appVersion"
+    },
+    "updates": {
+      "url": "https://u.expo.dev/30c2229d-af99-462b-9138-6876e5234e31"
     }
   }
 }
