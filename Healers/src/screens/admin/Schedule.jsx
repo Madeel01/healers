@@ -155,7 +155,7 @@ const Avatar = ({ uri, name, color, style, textStyle }) => {
   );
 };
 const SELECTABLE_TYPES = ["custom"];
-const isSelectable = (s) => !s.isPast && SELECTABLE_TYPES.includes(s.type);
+const isSelectable = (s) => !s.isPast && SELECTABLE_TYPES.includes(s.type) && !isInactive(s);
 const toSelection = (s) => ({
   appointmentId: s.id,
   childId: s.children?.[0]?.childId || null,
@@ -537,7 +537,7 @@ export default function ScheduleScreen({ navigation }) {
               setBulkDeleting(true);
               const res = await bulkDeleteAppointments(Object.values(selected));
               if (!res?.success) {
-                return Alert.alert("Could not completeeeee", res?.message || "Please try again.");
+                return Alert.alert("Could not complete", res?.message || "Please try again.");
               }
               const skipped = res.skipped?.length || 0;
               exitSelect();

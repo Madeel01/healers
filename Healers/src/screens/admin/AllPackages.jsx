@@ -236,6 +236,13 @@ export default function AllPackagesScreen({ navigation }) {
       .replace(/[-_]/g, " ")
       .replace(/\b\w/g, (char) => char.toUpperCase());
   };
+  const getPackageTitle = (item) =>
+    item.type === "per-session"
+      ? item.serviceId?.label || item.name
+      : item.name;
+
+  const getPriceSuffix = (type) =>
+    type === "per-session" ? "/ session" : "/ month";
 
   const renderPackage = ({ item }) => {
     return (
@@ -243,27 +250,33 @@ export default function AllPackagesScreen({ navigation }) {
         <View style={styles.packageTopRow}>
           <View style={styles.packageIcon}>
             <Feather
-              name={item.type === "batch"
-                ? "users"
-                : "user"}
+              name={item.type === "per-session" ? "clock" : "calendar"}
               size={fontSize(19)}
               color={colors.primary}
             />
           </View>
 
           <View style={styles.packageMain}>
-            <Text
-              style={styles.packageName}
-              numberOfLines={2}
-            >
-              {item.name}
+            <Text style={styles.packageName} numberOfLines={2}>
+              {getPackageTitle(item)}
             </Text>
 
-            <View style={styles.typeBadge}>
-              <Text style={styles.typeBadgeText}>
-                {getPackageType(item.type)}
-              </Text>
-            </View>
+            {item.type === "per-session" && item.serviceId ? (
+              <View
+                style={[
+                  styles.typeBadge,
+                  { backgroundColor: item.serviceId.bg },
+                ]}
+              >
+                <Text style={[styles.typeBadgeText, { color: item.serviceId.color }]}>
+                  Session
+                </Text>
+              </View>
+            ) : (
+              <View style={styles.typeBadge}>
+                <Text style={styles.typeBadgeText}>{getPackageType(item.type)}</Text>
+              </View>
+            )}
           </View>
 
           <Text style={styles.packagePrice}>
@@ -320,10 +333,8 @@ export default function AllPackagesScreen({ navigation }) {
             style={styles.deleteButton}
             activeOpacity={0.8}
             onPress={() =>
-              handleDeletePackage(
-                item._id,
-                item.name,
-              )}
+              handleDeletePackage(item._id, getPackageTitle(item))
+            }
           >
             <Feather
               name="trash-2"

@@ -10,7 +10,7 @@ const packageSchema = new mongoose.Schema(
 
     type: {
       type: String,
-      enum: ["per-month"],
+      enum: ["per-month","per-session"],
       required: true,
       index: true,
     },
@@ -30,6 +30,11 @@ const packageSchema = new mongoose.Schema(
       type: Number,
       required: true,
       min: 1,
+    },
+    serviceId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "Service",
+      default: undefined,
     },
 
     // sessionMinutes: {
@@ -74,6 +79,18 @@ packageSchema.index({
 //     );
 //   }
 // });
+packageSchema.pre("validate", function () {
+  if (this.type === "per-session" && !this.serviceId) {
+    this.invalidate("serviceId", "Per-session package needs a service.");
+  }
+  if (this.type === "per-month" && this.serviceId) {
+    this.invalidate("serviceId", "Per-month package cannot have a service.");
+  }
+});
 
+packageSchema.index(
+  { serviceId: 1 },
+  { unique: true, partialFilterExpression: { type: "per-session" } }
+);
 
 module.exports = mongoose.model("Package", packageSchema);

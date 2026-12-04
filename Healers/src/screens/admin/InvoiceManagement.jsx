@@ -178,6 +178,9 @@ export default function InvoiceManagementScreen({
   const [filterModalVisible, setFilterModalVisible] = useState(false);
 
   const [paymentModalVisible, setPaymentModalVisible] = useState(false);
+    const [cancelModalVisible, setCancelModalVisible] = useState(false);
+  const [cancelTargetInvoice, setCancelTargetInvoice] = useState(null);
+  const [cancelReason, setCancelReason] = useState("");
 
   const [selectedInvoice, setSelectedInvoice] = useState(null);
 
@@ -805,6 +808,74 @@ export default function InvoiceManagementScreen({
       ],
     );
   };
+  const handleCancelInvoice = (invoice) => {
+    const hasPayment =
+      Number(invoice.paidAmount || 0) > 0 ||
+      (Array.isArray(invoice.payments) && invoice.payments.length > 0) ||
+      ["Paid", "Partially Paid"].includes(invoice.status);
+
+    if (hasPayment || invoice.status === "Cancelled" || updatingStatusId) return;
+
+    setCancelTargetInvoice(invoice);
+    setCancelReason("");
+    setCancelModalVisible(true);
+  };
+
+  const handleConfirmCancelInvoice = async () => {
+    if (!cancelTargetInvoice || updatingStatusId) return;
+    const reason = cancelReason.trim();
+    if (reason.length < 3) {
+      Alert.alert("Reason Required", "Please enter why you are cancelling this invoice.");
+      return;
+    }
+
+    try {
+      setUpdatingStatusId(cancelTargetInvoice._id);
+      const response = await updateInvoiceStatusApi(
+        cancelTargetInvoice._id,
+        "Cancelled",
+        { cancellationReason: reason }
+      );
+      const result = response?.data?.success ? response.data : response;
+      if (!result?.success) {
+        throw new Error(result?.message || "Unable to cancel invoice.");
+      }
+
+      setCancelModalVisible(false);
+      setCancelTargetInvoice(null);
+      setCancelReason("");
+      await loadInvoices({ pageNumber: 1 });
+      Alert.alert("Cancelled", "Invoice cancelled successfully.");
+    } catch (error) {
+      Alert.alert(
+        "Error",
+        error?.response?.data?.message || error?.message || "Unable to cancel invoice."
+      );
+    } finally {
+      setUpdatingStatusId(null);
+    }
+  };
+
+    const handleRegenerateInvoice = (invoice) => {
+      const childId =
+        typeof invoice.childId === "object"
+          ? invoice.childId?._id || invoice.childId?.id
+          : invoice.childId;
+
+      const targetMonth =
+        invoice.cancelledBillingMonth ||
+        invoice.billingMonth ||
+        (invoice.invoiceDate ? new Date(invoice.invoiceDate).toISOString().slice(0, 7) : null);
+
+      navigation.navigate("CreateNewInvoice", {
+        regenerateFromInvoice: {
+          invoiceId: invoice._id,
+          childId,
+          childName: invoice.childId?.fullName || invoice.childName || "",
+          billingMonth: targetMonth,
+        },
+      });
+    };
 
   const renderInvoice = ({ item }) => {
     const theme = getStatusTheme(item.status);
@@ -827,6 +898,18 @@ export default function InvoiceManagementScreen({
 
     const canPay = balance > 0
       && !["Draft", "Cancelled"].includes(item.status);
+    
+      const canCancel =
+      !["Paid", "Partially Paid", "Cancelled"].includes(item.status) &&
+      Number(item.paidAmount || 0) === 0 &&
+      (!item.payments || item.payments.length === 0);
+
+    const canRegenerate =
+      item.status === "Cancelled" &&
+      Boolean(
+        item.cancelledBillingMonth ||
+          (item.items || []).some((i) => i.durationUnit === "month")
+      );
 
     return (
       <View style={styles.invoiceCard}>
@@ -849,15 +932,15 @@ export default function InvoiceManagementScreen({
             </View>
 
             <View style={styles.invoiceTextContainer}>
-              <Text
+              {/* <Text
                 style={styles.parentName}
                 numberOfLines={1}
               >
                 {parentName}
-              </Text>
+              </Text> */}
 
               <Text
-                style={styles.childSubtitle}
+                style={styles.parentName}
                 numberOfLines={2}
               >
                 Child: {childName}
@@ -1018,8 +1101,8 @@ export default function InvoiceManagementScreen({
                 color="#FFFFFF"
               /> */}
 
-              <Text style={styles.editPaymentText}>
-                Update Payment
+              <Text style={styles.editPaymentText1}>
+                Payment
               </Text>
             </TouchableOpacity>
           )}
@@ -1048,6 +1131,34 @@ export default function InvoiceManagementScreen({
               ) : (
                 <Ionicons name="logo-whatsapp" size={fontSize(20)} color="#FFFFFF" />
               )}
+            </TouchableOpacity>
+          )}
+          {canCancel && (
+            <TouchableOpacity
+              style={[
+                styles.remindBtn,
+                updatingStatusId === item._id && { opacity: 0.6 },
+              ]}
+              disabled={!!updatingStatusId}
+              onPress={() => handleCancelInvoice(item)}
+            >
+              {updatingStatusId === item._id ? (
+                <ActivityIndicator size="small" color="#BA1A1A" />
+              ) : (
+                <Feather name="x-circle" size={fontSize(16)} color="#BA1A1A" />
+              )}
+            </TouchableOpacity>
+          )}
+
+          {canRegenerate && (
+            <TouchableOpacity
+              style={styles.editPaymentBtn}
+              onPress={() => handleRegenerateInvoice(item)}
+            >
+              <Feather name="refresh-cw" size={fontSize(14)} color="#FFFFFF" />
+              <Text style={[styles.editPaymentText, { marginLeft: 6 }]}>
+                Regenerate
+              </Text>
             </TouchableOpacity>
           )}
         </View>
@@ -1513,6 +1624,68 @@ export default function InvoiceManagementScreen({
 
       {renderFilterModal()}
       {renderPaymentModal()}
+      <Modal
+        visible={cancelModalVisible}
+        transparent
+        animationType="fade"
+        onRequestClose={() => !updatingStatusId && setCancelModalVisible(false)}
+      >
+        <KeyboardAvoidingView
+          style={{ flex: 1, backgroundColor: "rgba(15, 23, 42, 0.45)", justifyContent: "center", padding: 20 }}
+          behavior={Platform.OS === "ios" ? "padding" : undefined}
+        >
+          <View style={{ backgroundColor: "#FFFFFF", borderRadius: 16, padding: 20 }}>
+            <Text style={{ fontSize: 17, fontFamily: fonts.bold, color: "#0F172A" }}>
+              Cancel Invoice {cancelTargetInvoice?.invoiceNumber}
+            </Text>
+            <Text style={{ fontSize: 13, color: "#64748B", marginTop: 4, marginBottom: 12 }}>
+              Please enter the reason for cancellation. This will appear on the invoice PDF.
+            </Text>
+
+            <TextInput
+              style={{
+                borderWidth: 1,
+                borderColor: "#CBD5E1",
+                borderRadius: 10,
+                padding: 12,
+                minHeight: 84,
+                textAlignVertical: "top",
+                color: "#0F172A",
+              }}
+              multiline
+              placeholder="e.g., Package changed before billing / Duplicate invoice..."
+              placeholderTextColor="#94A3B8"
+              value={cancelReason}
+              onChangeText={setCancelReason}
+            />
+
+            <View style={{ flexDirection: "row", gap: 10, marginTop: 16 }}>
+              <TouchableOpacity
+                style={[styles.cancelPaymentBtn, { flex: 1 }]}
+                disabled={!!updatingStatusId}
+                onPress={() => setCancelModalVisible(false)}
+              >
+                <Text style={styles.cancelPaymentText}>Close</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[
+                  styles.editPaymentBtn,
+                  { flex: 1, backgroundColor: "#DC2626" },
+                  !!updatingStatusId && { opacity: 0.6 },
+                ]}
+                disabled={!!updatingStatusId}
+                onPress={handleConfirmCancelInvoice}
+              >
+                {updatingStatusId ? (
+                  <ActivityIndicator size="small" color="#FFFFFF" />
+                ) : (
+                  <Text style={styles.editPaymentText}>Confirm Cancel</Text>
+                )}
+              </TouchableOpacity>
+            </View>
+          </View>
+        </KeyboardAvoidingView>
+      </Modal>
     </View>
   );
 }
@@ -2167,9 +2340,9 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: "#FBE9C8",
   },
-  parentName: { fontSize: fontSize(17), fontFamily: fonts.bold, color: "#10364E" },
-  childSubtitle: { marginTop: hp(3), fontSize: fontSize(13), color: "#64748B", fontFamily: fonts.regular },
-  invoiceNumber: { marginTop: hp(4), fontSize: fontSize(12), color: "#91A3BD", fontFamily: fonts.regular },
+  parentName: { fontSize: fontSize(15), fontFamily: fonts.bold, color: "#10364E" },
+  childSubtitle: { marginTop: hp(0), fontSize: fontSize(13), color: "#64748B", fontFamily: fonts.regular },
+  invoiceNumber: { marginTop: hp(0), fontSize: fontSize(12), color: "#91A3BD", fontFamily: fonts.regular },
   invoiceDatesRow: { flexDirection: "row", gap: wp(10), marginBottom: hp(20) },
   invoiceDateBlock: { flex: 1, padding: wp(12), borderRadius: wp(15), backgroundColor: "#F7FAFD" },
   invoiceDateLabel: { fontSize: fontSize(12), fontFamily: fonts.regular, color: "#60758E", marginBottom: hp(6) },
@@ -2200,11 +2373,11 @@ const styles = StyleSheet.create({
   cardProgressTrack: { height: hp(7), backgroundColor: "#FCE1E4", borderRadius: wp(10), overflow: "hidden" },
   cardProgressFill: { height: "100%", backgroundColor: "#059669" },
   cardProgressText: { fontSize: fontSize(12), color: "#60758E", fontFamily: fonts.regular, textAlign: "right" },
-  actionRow: { flexDirection: "row", alignItems: "center", gap: wp(10) },
+  actionRow: { flexDirection: "row", alignItems: "center", gap: wp(7) },
   iconCircleBtn: {
     width: wp(48),
-    height: hp(46),
-    borderRadius: wp(13),
+    height: hp(40),
+    borderRadius: wp(10),
     backgroundColor: "#F1F5F9",
     alignItems: "center",
     justifyContent: "center",
@@ -2215,16 +2388,28 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "center",
     backgroundColor: "#00497B",
-    borderRadius: wp(12),
-    paddingHorizontal: wp(8),
-    height: hp(46),
-    gap: wp(7),
+    borderRadius: wp(10),
+    paddingHorizontal: wp(6),
+    height: hp(40),
+    gap: wp(5),
   },
+  // editPaymentBtn1: {
+  //   flex: 1,
+  //   flexDirection: "row",
+  //   alignItems: "center",
+  //   justifyContent: "center",
+  //   backgroundColor: "#00497B",
+  //   borderRadius: wp(12),
+  //   paddingHorizontal: wp(8),
+  //   height: hp(40),
+  //   gap: wp(7),
+  // },
   editPaymentText: { fontSize: fontSize(13), fontFamily: fonts.semiBold, color: "#FFFFFF" },
+  editPaymentText1: { fontSize: fontSize(12), fontFamily: fonts.semiBold, color: "#FFFFFF" },
   remindBtn: {
     width: wp(48),
-    height: hp(46),
-    borderRadius: wp(13),
+    height: hp(40),
+    borderRadius: wp(10),
     backgroundColor: "#FFF6F6",
     borderWidth: 1,
     borderColor: "#FCD7D7",
@@ -2245,8 +2430,8 @@ const styles = StyleSheet.create({
   },
   whatsappBtn: {
     width: wp(48),
-    height: hp(46),
-    borderRadius: wp(13),
+    height: hp(40),
+    borderRadius: wp(10),
     backgroundColor: "#25D366",
     alignItems: "center",
     justifyContent: "center",

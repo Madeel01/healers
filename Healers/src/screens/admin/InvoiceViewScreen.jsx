@@ -86,6 +86,46 @@ const getInvoiceHtml = (invoice, logoBase64) => {
   const total = Number(invoice.totalAmount || 0);
   const paid = Number(invoice.paidAmount || 0);
   const balance = Number(invoice.balanceDue ?? total - paid);
+    const clinic = {
+    name: invoice.clinic?.name || "HEALERS INSTITUTION",
+    address: invoice.clinic?.address || "",
+    phone: invoice.clinic?.phone || "",
+    email: invoice.clinic?.email || "",
+  };
+
+  const payments = Array.isArray(invoice.payments) ? invoice.payments : [];
+  const paymentMethodsHtml =
+    (invoice.status === "Paid" || invoice.status === "Partially Paid") && paid > 0
+      ? payments.length > 0
+        ? `<div class="payment-methods">
+            ${payments
+              .map(
+                (p) =>
+                  `<div class="pm-line">• ${escapeHtml(p.paymentMethod || "Other")}: ${escapeHtml(money(p.amount))}${p.paidAt ? ` (${escapeHtml(dateText(p.paidAt))})` : ""}${p.reference ? ` · Ref: ${escapeHtml(p.reference)}` : ""}</div>`
+              )
+              .join("")}
+          </div>`
+        : `<div class="payment-methods"><div class="pm-line">Method: Recorded</div></div>`
+      : "";
+
+  const stampHtml =
+    invoice.status === "Paid" && paidStampBase64
+      ? `<div class="stamp-wrap"><img src="data:image/png;base64,${paidStampBase64}" class="paid-stamp-img" alt="PAID" /></div>`
+      : invoice.status === "Partially Paid"
+        ? `<div class="stamp-wrap">
+             <div class="text-stamp partial-stamp">
+               <div class="text-stamp-main">PARTIALLY PAID</div>
+               <div class="text-stamp-sub">Balance: ${escapeHtml(money(balance))}</div>
+             </div>
+           </div>`
+        : invoice.status === "Cancelled"
+          ? `<div class="stamp-wrap">
+               <div class="text-stamp cancel-stamp">
+                 <div class="text-stamp-main">CANCELLED</div>
+                 ${invoice.cancelledAt ? `<div class="text-stamp-sub">${escapeHtml(dateText(invoice.cancelledAt))}</div>` : ""}
+               </div>
+             </div>`
+          : "";
 
   const rows = items
     .map((item, index) => {
@@ -332,6 +372,20 @@ const getInvoiceHtml = (invoice, logoBase64) => {
       white-space: pre-wrap;
       overflow-wrap: anywhere;
     }
+          .clinic-meta { font-size: 9.5pt; color: #475569; margin-top: 3px; }
+    .totals-wrapper { position: relative; margin: 28px 0 32px; page-break-inside: avoid; display: flex; justify-content: space-between; align-items: center; gap: 18px; }
+    .stamp-wrap { flex: 1; display: flex; justify-content: center; align-items: center; }
+    .paid-stamp-img { width: 128px; height: 128px; object-fit: contain; transform: rotate(-14deg); opacity: 0.9; }
+    .text-stamp { border: 3.5px double; border-radius: 10px; padding: 10px 18px; text-align: center; transform: rotate(-12deg); display: inline-block; }
+    .partial-stamp { border-color: #b45309; color: #b45309; background: rgba(254, 243, 199, 0.45); }
+    .cancel-stamp { border-color: #b91c1c; color: #b91c1c; background: rgba(254, 226, 226, 0.45); }
+    .text-stamp-main { font-size: 14pt; font-weight: 800; letter-spacing: 1.5px; }
+    .text-stamp-sub { font-size: 8.5pt; font-weight: 600; margin-top: 3px; }
+    .payment-methods { margin: -2px 0 8px; padding-left: 4px; color: #475569; font-size: 8.5pt; }
+    .pm-line { margin-top: 2px; }
+    .cancel-reason-box { margin-top: 30px; padding: 12px 14px; border-left: 4px solid #dc2626; background: #fef2f2; border-radius: 6px; page-break-inside: avoid; }
+    .cancel-reason-title { color: #991b1b; font-size: 9.5pt; font-weight: bold; margin-bottom: 4px; }
+    .cancel-reason-text { color: #7f1d1d; font-size: 9.5pt; line-height: 1.5; }
 
     .footer {
       margin-top: 35px;
@@ -357,8 +411,10 @@ const getInvoiceHtml = (invoice, logoBase64) => {
       : ""
   }
 
-    <div class="company">${escapeHtml(COMPANY.name)}</div>
-    <div class="address">${escapeHtml(COMPANY.address)}</div>
+    <div class="company">${escapeHtml(clinic.name)}</div>
+    ${clinic.address ? `<div class="address">${escapeHtml(clinic.address)}</div>` : ""}
+    ${clinic.phone ? `<div class="clinic-meta">Phone: ${escapeHtml(clinic.phone)}</div>` : ""}
+    ${clinic.email ? `<div class="clinic-meta">Email: ${escapeHtml(clinic.email)}</div>` : ""}
   </div>
 
     <div>
@@ -452,43 +508,42 @@ const getInvoiceHtml = (invoice, logoBase64) => {
     </tbody>
   </table>
 
-  <div class="totals">
-    <div class="total-row">
-      <span>Sub Total</span>
-      <span>${escapeHtml(money(subTotal))}</span>
-    </div>
-
-    ${
-    discount > 0
-      ? `
-          <div class="total-row">
-            <span>Discount</span>
-            <span>-${escapeHtml(money(discount))}</span>
-          </div>
-        `
-      : ""
-  }
-
-    <div class="total-row">
-      <span>Tax (${Number(invoice.taxPercentage || 0)}%)</span>
-      <span>${escapeHtml(money(tax))}</span>
-    </div>
-
-    <div class="total-row grand">
-      <span>Total</span>
-      <span>${escapeHtml(money(total))}</span>
-    </div>
-
-    <div class="total-row paid">
-      <span>Payment Received</span>
-      <span>-${escapeHtml(money(paid))}</span>
-    </div>
-
-    <div class="total-row due">
-      <span>Balance Due</span>
-      <span>${escapeHtml(money(balance))}</span>
+    <div class="totals-wrapper">
+    ${stampHtml}
+    <div class="totals" style="margin: 0;">
+      <div class="total-row">
+        <span>Sub Total</span>
+        <span>${escapeHtml(money(subTotal))}</span>
+      </div>
+      ${discount > 0 ? `<div class="total-row"><span>Discount</span><span>-${escapeHtml(money(discount))}</span></div>` : ""}
+      <div class="total-row">
+        <span>Tax (${Number(invoice.taxPercentage || 0)}%)</span>
+        <span>${escapeHtml(money(tax))}</span>
+      </div>
+      <div class="total-row grand">
+        <span>Total</span>
+        <span>${escapeHtml(money(total))}</span>
+      </div>
+      <div class="total-row paid">
+        <span>Payment Received</span>
+        <span>-${escapeHtml(money(paid))}</span>
+      </div>
+      ${paymentMethodsHtml}
+      <div class="total-row due">
+        <span>Balance Due</span>
+        <span>${escapeHtml(money(balance))}</span>
+      </div>
     </div>
   </div>
+
+  ${
+    invoice.status === "Cancelled" && invoice.cancellationReason
+      ? `<div class="cancel-reason-box">
+           <div class="cancel-reason-title">Cancellation Reason</div>
+           <div class="cancel-reason-text">${escapeHtml(invoice.cancellationReason)}</div>
+         </div>`
+      : ""
+  }
 
   ${
     invoice.clinicalSummary
@@ -530,7 +585,7 @@ const getInvoiceHtml = (invoice, logoBase64) => {
   }
 
   <div class="footer">
-    ${escapeHtml(COMPANY.name)} •
+    ${escapeHtml(clinic.name)} •
     ${escapeHtml(invoice.invoiceNumber)}
   </div>
 </body>
@@ -582,12 +637,20 @@ const TotalRow = ({
 
 export default function InvoiceViewScreen({ navigation, route }) {
   const invoiceId = route.params?.invoiceId;
+  const previewInvoice = route.params?.previewInvoice || null;
+  const isPreview = Boolean(previewInvoice && !invoiceId);
 
-  const [invoice, setInvoice] = useState(null);
-  const [loading, setLoading] = useState(true);
+  const [invoice, setInvoice] = useState(previewInvoice);
+  const [loading, setLoading] = useState(!previewInvoice);
   const [downloading, setDownloading] = useState(false);
 
   const loadInvoice = useCallback(async () => {
+    if (previewInvoice && !invoiceId) {
+      setInvoice(previewInvoice);
+      setLoading(false);
+      return;
+    }
+
     try {
       setLoading(true);
 
@@ -614,7 +677,7 @@ export default function InvoiceViewScreen({ navigation, route }) {
     } finally {
       setLoading(false);
     }
-  }, [invoiceId]);
+  }, [invoiceId, previewInvoice]);
 
   useFocusEffect(
     useCallback(() => {
@@ -723,12 +786,17 @@ export default function InvoiceViewScreen({ navigation, route }) {
               />
 
               <Text style={styles.companyName}>
-                {COMPANY.name}
+                {invoice.clinic?.name || "HEALERS INSTITUTION"}
               </Text>
-
-              <Text style={styles.companyAddress}>
-                {COMPANY.address}
-              </Text>
+              {!!invoice.clinic?.address && (
+                <Text style={styles.companyAddress}>{invoice.clinic.address}</Text>
+              )}
+              {!!invoice.clinic?.phone && (
+                <Text style={styles.companyAddress}>Phone: {invoice.clinic.phone}</Text>
+              )}
+              {!!invoice.clinic?.email && (
+                <Text style={styles.companyAddress}>Email: {invoice.clinic.email}</Text>
+              )}
             </View>
 
             <View style={styles.invoiceHeading}>
@@ -947,14 +1015,105 @@ export default function InvoiceViewScreen({ navigation, route }) {
               danger
             />
 
+            {/* <TotalRow
+              label="Payment Received"
+              value={`-${money(paid)}`}
+              danger
+            /> */}
+
+            {(invoice.status === "Paid" || invoice.status === "Partially Paid") &&
+              paid > 0 &&
+              (invoice.payments || []).map((p, idx) => (
+                <Text
+                  key={String(p._id || idx)}
+                  style={{ fontSize: 11, color: "#475569", marginBottom: 4, textAlign: "right" }}
+                >
+                  • {p.paymentMethod || "Other"}: {money(p.amount)}
+                  {p.paidAt ? ` (${dateText(p.paidAt)})` : ""}
+                </Text>
+              ))}
+
             <TotalRow
               label="Balance Due"
               value={money(balance)}
               bold
               background
             />
-          </View>
 
+            {invoice.status === "Paid" && (
+              <Image
+                source={require("../../asstes/paid_stamp.png")}
+                style={{
+                  width: 115,
+                  height: 115,
+                  alignSelf: "center",
+                  marginTop: 14,
+                  transform: [{ rotate: "-14deg" }],
+                  opacity: 0.9,
+                }}
+                resizeMode="contain"
+              />
+            )}
+
+            {invoice.status === "Partially Paid" && (
+              <View
+                style={{
+                  alignSelf: "center",
+                  marginTop: 14,
+                  borderWidth: 2,
+                  borderColor: "#B45309",
+                  backgroundColor: "#FEF3C7",
+                  borderRadius: 8,
+                  paddingHorizontal: 16,
+                  paddingVertical: 6,
+                  transform: [{ rotate: "-8deg" }],
+                }}
+              >
+                <Text style={{ color: "#B45309", fontFamily: fonts.bold, fontSize: 13 }}>
+                  PARTIALLY PAID
+                </Text>
+              </View>
+            )}
+
+            {invoice.status === "Cancelled" && (
+              <View
+                style={{
+                  alignSelf: "center",
+                  marginTop: 14,
+                  borderWidth: 2,
+                  borderColor: "#B91C1C",
+                  backgroundColor: "#FEE2E2",
+                  borderRadius: 8,
+                  paddingHorizontal: 16,
+                  paddingVertical: 6,
+                  transform: [{ rotate: "-8deg" }],
+                }}
+              >
+                <Text style={{ color: "#B91C1C", fontFamily: fonts.bold, fontSize: 13 }}>
+                  CANCELLED
+                </Text>
+              </View>
+            )}
+          </View>
+          {invoice.status === "Cancelled" && !!invoice.cancellationReason && (
+            <View
+              style={{
+                marginTop: 14,
+                padding: 12,
+                borderLeftWidth: 4,
+                borderLeftColor: "#DC2626",
+                backgroundColor: "#FEF2F2",
+                borderRadius: 6,
+              }}
+            >
+              <Text style={{ color: "#991B1B", fontFamily: fonts.bold, fontSize: 12, marginBottom: 4 }}>
+                Cancellation Reason
+              </Text>
+              <Text style={{ color: "#7F1D1D", fontSize: 12, lineHeight: 18 }}>
+                {invoice.cancellationReason}
+              </Text>
+            </View>
+          )}
           {!!invoice.clinicalSummary && (
             <View style={styles.notesSection}>
               <Text style={styles.sectionLabel}>
@@ -990,37 +1149,38 @@ export default function InvoiceViewScreen({ navigation, route }) {
               </Text>
             </View>
           )}
-
-          <TouchableOpacity
-            style={[
-              styles.downloadButton,
-              downloading && styles.disabledButton,
-            ]}
-            activeOpacity={0.8}
-            disabled={downloading}
-            onPress={handleDownloadPdf}
-          >
-            {downloading
-              ? (
-                <ActivityIndicator
-                  color="#FFFFFF"
-                  size="small"
-                />
-              )
-              : (
-                <Feather
-                  name="download"
-                  size={fontSize(20)}
-                  color="#100909"
-                />
-              )}
-
-            <Text style={styles.downloadText}>
+          {!isPreview && (
+            <TouchableOpacity
+              style={[
+                styles.downloadButton,
+                downloading && styles.disabledButton,
+              ]}
+              activeOpacity={0.8}
+              disabled={downloading}
+              onPress={handleDownloadPdf}
+            >
               {downloading
-                ? "Generating PDF..."
-                : "Download Invoice PDF"}
-            </Text>
-          </TouchableOpacity>
+                ? (
+                  <ActivityIndicator
+                    color="#FFFFFF"
+                    size="small"
+                  />
+                )
+                : (
+                  <Feather
+                    name="download"
+                    size={fontSize(20)}
+                    color="#100909"
+                  />
+                )}
+
+              <Text style={styles.downloadText}>
+                {downloading
+                  ? "Generating PDF..."
+                  : "Download Invoice PDF"}
+              </Text>
+            </TouchableOpacity>
+          )}
         </View>
       </ScrollView>
 

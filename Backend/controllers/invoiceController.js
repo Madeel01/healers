@@ -1,13 +1,75 @@
 const Invoice = require("../models/invoice");
 const User = require("../models/User");
 const mongoose = require("mongoose");
+const Scheduling = require("../models/Scheduling");
+const SystemSetting = require("../models/SystemSetting");
 
-const generateInvoiceNumber = async () => {
+
+const getClinicDetails = async () => {
+  const s = await SystemSetting.findOne()
+    .select("clinicName address phone email")
+    .lean();
+  return {
+    name: s?.clinicName || "HEALERS INSTITUTION",
+    address: s?.address || "",
+    phone: s?.phone || "",
+    email: s?.email || "",
+  };
+};
+
+const resolveInvoiceMonth = (billingMonth, invoiceDate) => {
+  if (typeof billingMonth === "string" && /^\d{4}-\d{2}$/.test(billingMonth)) {
+    return billingMonth;
+  }
+  const d = invoiceDate ? new Date(invoiceDate) : new Date();
+  return Number.isNaN(d.getTime())
+    ? new Date().toISOString().slice(0, 7)
+    : d.toISOString().slice(0, 7);
+};
+const isMonthlyInvoice = (invoice) =>
+  Boolean(invoice?.billingMonth || invoice?.cancelledBillingMonth) ||
+  (invoice?.items || []).some((item) => item.durationUnit === "month");
+const restorePackageOnMonthlySessions = async ({ childId, billingMonth, packageId, session }) => {
+  if (!childId || !billingMonth || !packageId) return 0;
+  const [year, month] = billingMonth.split("-").map(Number);
+  const childObjId = new mongoose.Types.ObjectId(childId);
+  const pkgObjId = new mongoose.Types.ObjectId(packageId);
+  const result = await Scheduling.updateMany(
+    {
+      year,
+      month,
+      appointments: {
+        $elemMatch: {
+          feeType: "per-month",
+          "children.childId": childObjId,
+          packageId: null,
+        },
+      },
+    },
+    {
+      $set: { "appointments.$[ap].packageId": pkgObjId },
+    },
+    {
+      arrayFilters: [
+        {
+          "ap.feeType": "per-month",
+          "ap.children.childId": childObjId,
+          "ap.packageId": null,
+        },
+      ],
+      session,
+    }
+  );
+  return result.modifiedCount || 0;
+};
+
+const generateInvoiceNumber = async (session = null) => {
   const year = new Date().getFullYear();
 
   const lastInvoice = await Invoice.findOne({
     invoiceNumber: new RegExp(`^INV-${year}-`),
-  })
+  }).session(session || null)
+
     .sort({ createdAt: -1 })
     .select("invoiceNumber")
     .lean();
@@ -156,6 +218,7 @@ exports.createInvoice = async (req, res) => {
       discountValue = 0,
       taxPercentage = 0,
       clinicalSummary = "",
+      billingMonth = null,
       notes = "",
       termsAndConditions = "",
       status = "Pending",
@@ -225,53 +288,118 @@ exports.createInvoice = async (req, res) => {
       });
     }
 
-    const calculated = calculateInvoice({
+        const calculated = calculateInvoice({
       items,
       discountType,
       discountValue,
       taxPercentage,
     });
 
-    const invoiceNumber = await generateInvoiceNumber();
+    const monthly =
+      Boolean(billingMonth) ||
+      calculated.normalizedItems.some((i) => i.durationUnit === "month");
+    const targetMonth = monthly ? resolveInvoiceMonth(billingMonth, invoiceDate) : null;
 
-    const invoice = await Invoice.create({
-      invoiceNumber,
-      childId,
-      parentId: parentId || null,
-      createdBy: req.user._id || req.user.id,
-      invoiceDate: invoiceDate || new Date(),
-      dueDate: dueDate || null,
-      referenceNumber,
+    let createdInvoice = null;
+    const dbSession = await mongoose.startSession();
 
-      items: calculated.normalizedItems,
+    try {
+      await dbSession.withTransaction(async () => {
+        if (monthly && targetMonth) {
+          const dup = await Invoice.exists({
+            childId,
+            billingMonth: targetMonth,
+            status: { $ne: "Cancelled" },
+          }).session(dbSession);
 
-      subTotal: calculated.subTotal,
-      discountType,
-      discountValue: Number(discountValue) || 0,
-      discountAmount: calculated.discountAmount,
+          if (dup) {
+            throw new Error("MONTHLY_INVOICE_EXISTS");
+          }
+        }
 
-      taxPercentage: Number(taxPercentage) || 0,
-      taxAmount: calculated.taxAmount,
+        const invoiceNumber = await generateInvoiceNumber(dbSession);
 
-      totalAmount: calculated.totalAmount,
-      paidAmount: 0,
-      balanceDue: calculated.totalAmount,
+        const [inv] = await Invoice.create(
+          [
+            {
+              invoiceNumber,
+              childId,
+              parentId: parentId || null,
+              createdBy: req.user._id || req.user.id,
+              invoiceDate: invoiceDate || new Date(),
+              dueDate: dueDate || null,
+              referenceNumber,
+              billingMonth: targetMonth,
 
-      status,
-      clinicalSummary,
-      notes,
-      termsAndConditions,
-    });
+              items: calculated.normalizedItems,
+
+              subTotal: calculated.subTotal,
+              discountType,
+              discountValue: Number(discountValue) || 0,
+              discountAmount: calculated.discountAmount,
+
+              taxPercentage: Number(taxPercentage) || 0,
+              taxAmount: calculated.taxAmount,
+
+              totalAmount: calculated.totalAmount,
+              paidAmount: 0,
+              balanceDue: calculated.totalAmount,
+
+              status,
+              clinicalSummary,
+              notes,
+              termsAndConditions,
+            },
+          ],
+          { session: dbSession }
+        );
+
+        createdInvoice = inv;
+
+        // Requirement 2: Restore packageId to all per-month sessions where it was cleared on cancel
+        if (monthly && targetMonth && status === "Pending") {
+          let pkgId =
+            items.find((i) => i.packageId)?.packageId || null;
+
+          if (!pkgId) {
+            const childDoc = await User.findById(childId)
+              .select("packageId")
+              .session(dbSession)
+              .lean();
+            pkgId = childDoc?.packageId || null;
+          }
+
+          if (pkgId) {
+            await restorePackageOnMonthlySessions({
+              childId,
+              billingMonth: targetMonth,
+              packageId: pkgId,
+              session: dbSession,
+            });
+          }
+        }
+      });
+    } finally {
+      await dbSession.endSession();
+    }
 
     return res.status(201).json({
       success: true,
-      message: status === "Draft"
-        ? "Invoice draft saved successfully."
-        : "Invoice created successfully.",
-      data: invoice,
+      message:
+        status === "Draft"
+          ? "Invoice draft saved successfully."
+          : "Invoice created successfully.",
+      data: createdInvoice,
     });
   } catch (error) {
     console.error("createInvoice error:", error);
+
+    if (error.message === "MONTHLY_INVOICE_EXISTS") {
+      return res.status(409).json({
+        success: false,
+        message: "An active monthly invoice already exists for this child in that month.",
+      });
+    }
 
     return res.status(500).json({
       success: false,
@@ -523,27 +651,19 @@ exports.getInvoiceById = async (req, res) => {
       });
     }
 
-    const invoice = await Invoice.findById(invoiceId)
-      .populate(
-        "childId",
-        "_id fullName email phone profileImage fatherName fatherCnic age packageId discountedPrice",
-      )
-      .populate(
-        "createdBy",
-        "_id fullName role",
-      )
-      .lean();
-
+    const [invoice, clinic] = await Promise.all([
+      Invoice.findById(invoiceId)
+        .populate("childId", "_id fullName email phone address profileImage fatherName fatherCnic age packageId discountedPrice")
+        .populate("createdBy", "_id fullName role")
+        .lean(),
+      getClinicDetails(),
+    ]);
     if (!invoice) {
-      return res.status(404).json({
-        success: false,
-        message: "Invoice not found.",
-      });
+      return res.status(404).json({ success: false, message: "Invoice not found." });
     }
-
     return res.status(200).json({
       success: true,
-      data: invoice,
+      data: { ...invoice, clinic },
     });
   } catch (error) {
     console.error(
@@ -782,77 +902,171 @@ exports.getInvoiceChildren = async (req, res) => {
 };
 
 exports.updateInvoiceStatus = async (req, res) => {
+  let dbSession;
   try {
     const { invoiceId } = req.params;
-    const { status } = req.body;
+    const { status, cancellationReason = "" } = req.body;
+    const cleanReason = String(cancellationReason || "").trim();
 
     if (!mongoose.Types.ObjectId.isValid(invoiceId)) {
+      return res.status(400).json({ success: false, message: "Invalid invoice ID." });
+    }
+
+    if (!["Pending", "Cancelled"].includes(status)) {
       return res.status(400).json({
         success: false,
-        message: "Invalid invoice ID.",
+        message: "Status must be Pending or Cancelled.",
+      });
+    }
+    if (status === "Cancelled" && cleanReason.length < 3) {
+      return res.status(400).json({
+        success: false,
+        message: "Please provide a reason for cancelling this invoice.",
       });
     }
 
-    if (!status) {
-      return res.status(400).json({
-        success: false,
-        message: "Invoice status is required.",
-      });
-    }
+    let updatedInvoice = null;
+    dbSession = await mongoose.startSession();
 
-    if (status !== "Pending") {
-      return res.status(400).json({
-        success: false,
-        message: "Draft invoices can only be changed to Pending.",
-      });
-    }
+    await dbSession.withTransaction(async () => {
+      const existing = await Invoice.findById(invoiceId).session(dbSession);
+      if (!existing) throw new Error("INVOICE_NOT_FOUND");
 
-    const invoice = await Invoice.findOneAndUpdate(
-      {
-        _id: invoiceId,
-        status: "Draft",
-      },
-      {
-        $set: {
-          status: "Pending",
-        },
-      },
-      {
-        new: true,
-        runValidators: true,
-      },
-    );
+      // Case A: Draft -> Pending (activate draft & restore packageId if monthly)
+      if (status === "Pending") {
+        if (existing.status !== "Draft") {
+          throw new Error(`CANNOT_ACTIVATE:${existing.status}`);
+        }
+        existing.status = "Pending";
+        await existing.save({ session: dbSession });
+        updatedInvoice = existing;
 
-    if (!invoice) {
-      const existingInvoice = await Invoice.findById(invoiceId)
-        .select("status")
-        .lean();
-
-      if (!existingInvoice) {
-        return res.status(404).json({
-          success: false,
-          message: "Invoice not found.",
-        });
+        if (isMonthlyInvoice(existing)) {
+          const targetMonth = resolveInvoiceMonth(existing.billingMonth, existing.invoiceDate);
+          let pkgId = existing.items?.find((i) => i.packageId)?.packageId || null;
+          if (!pkgId) {
+            const childDoc = await User.findById(existing.childId)
+              .select("packageId")
+              .session(dbSession)
+              .lean();
+            pkgId = childDoc?.packageId || null;
+          }
+          if (pkgId) {
+            await restorePackageOnMonthlySessions({
+              childId: existing.childId,
+              billingMonth: targetMonth,
+              packageId: pkgId,
+              session: dbSession,
+            });
+          }
+        }
+        return;
       }
 
-      return res.status(409).json({
-        success: false,
-        message: `Cannot update invoice with status ${existingInvoice.status}. Only Draft invoices can be activated.`,
-      });
-    }
+      // Case B: Requirement 1 -> Cancel ONLY if payment has NOT been updated
+      if (existing.status === "Cancelled") {
+        throw new Error("ALREADY_CANCELLED");
+      }
+
+      const hasPayment =
+        Number(existing.paidAmount || 0) > 0 ||
+        (Array.isArray(existing.payments) && existing.payments.length > 0) ||
+        ["Paid", "Partially Paid"].includes(existing.status);
+
+      if (hasPayment) {
+        throw new Error("PAYMENT_ALREADY_UPDATED");
+      }
+
+      const monthly = isMonthlyInvoice(existing);
+      const targetMonth = monthly
+        ? resolveInvoiceMonth(existing.billingMonth, existing.invoiceDate)
+        : null;
+      existing.status = "Cancelled";
+      existing.cancellationReason = cleanReason;
+      existing.cancelledAt = new Date();
+      existing.cancelledBy = req.user?._id || req.user?.id || null;
+      if (existing.appointmentId) {
+        existing.cancelledAppointmentId = existing.appointmentId;
+        existing.appointmentId = null;
+      }
+      if (monthly) {
+        existing.cancelledBillingMonth = targetMonth;
+        existing.billingMonth = null;
+      }
+      await existing.save({ session: dbSession });
+      updatedInvoice = existing;
+
+      // Remove packageId ONLY on that child's per-month sessions in that month
+      if (monthly && targetMonth) {
+        const [year, month] = targetMonth.split("-").map(Number);
+        const childObjId = new mongoose.Types.ObjectId(existing.childId);
+
+        await Scheduling.updateMany(
+          {
+            year,
+            month,
+            appointments: {
+              $elemMatch: {
+                feeType: "per-month",
+                "children.childId": childObjId,
+                packageId: { $ne: null },
+              },
+            },
+          },
+          {
+            $set: { "appointments.$[ap].packageId": null },
+          },
+          {
+            arrayFilters: [
+              {
+                "ap.feeType": "per-month",
+                "ap.children.childId": childObjId,
+                "ap.packageId": { $ne: null },
+              },
+            ],
+            session: dbSession,
+          }
+        );
+      }
+    });
 
     return res.status(200).json({
       success: true,
-      message: "Invoice status updated successfully.",
-      data: invoice,
+      message:
+        status === "Cancelled"
+          ? "Invoice cancelled successfully."
+          : "Invoice status updated successfully.",
+      data: updatedInvoice,
     });
   } catch (error) {
     console.error("updateInvoiceStatus error:", error);
+
+    if (error.message === "INVOICE_NOT_FOUND") {
+      return res.status(404).json({ success: false, message: "Invoice not found." });
+    }
+    if (error.message === "ALREADY_CANCELLED") {
+      return res.status(409).json({ success: false, message: "Invoice is already cancelled." });
+    }
+    if (error.message === "PAYMENT_ALREADY_UPDATED") {
+      return res.status(409).json({
+        success: false,
+        message: "Cannot cancel an invoice after payment has been recorded.",
+      });
+    }
+    if (error.message?.startsWith("CANNOT_ACTIVATE:")) {
+      const st = error.message.split(":")[1];
+      return res.status(409).json({
+        success: false,
+        message: `Cannot update invoice with status ${st}. Only Draft invoices can be activated.`,
+      });
+    }
 
     return res.status(500).json({
       success: false,
       message: "Failed to update invoice status.",
     });
+  } finally {
+    if (dbSession) await dbSession.endSession();
   }
 };
 
@@ -1261,13 +1475,14 @@ exports.getMyInvoiceById = async (req, res) => {
 
     await syncOverdueInvoices(childObjectId);
 
-    const invoice = await Invoice.findOne({
-      _id: invoiceId,
-      childId: childObjectId,
-      status: {
-        $in: ALLOWED_STATUSES,
-      },
-    })
+    const [invoice, clinic] = await Promise.all([
+      Invoice.findOne({
+        _id: invoiceId,
+        childId: childObjectId,
+        status: {
+          $in: ALLOWED_STATUSES,
+        },
+      })
       .populate(
         "childId",
         "fullName email phone profileImage",
@@ -1276,7 +1491,10 @@ exports.getMyInvoiceById = async (req, res) => {
         "parentId",
         "fullName email phone",
       )
-      .lean();
+      .lean(),
+      getClinicDetails(),
+    ]);
+    
 
     if (!invoice) {
       return res.status(404).json({
@@ -1288,7 +1506,7 @@ exports.getMyInvoiceById = async (req, res) => {
     return res.status(200).json({
       success: true,
       message: "Invoice details fetched successfully.",
-      data: invoice,
+      data: { ...invoice, clinic },
     });
   } catch (error) {
     console.error("getMyInvoiceById error:", error);

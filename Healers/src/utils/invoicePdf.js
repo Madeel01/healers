@@ -52,10 +52,16 @@ const durationText = (item) => {
   return `${quantity} ${unit}${quantity !== 1 ? "s" : ""}`;
 };
 
-const getInvoiceHtml = (invoice, logoBase64) => {
+const getInvoiceHtml = (invoice, logoBase64, paidStampBase64 = "") => {
   const child = invoice.childId || {};
   const parent = invoice.parentId || {};
   const items = invoice.items || [];
+  const clinic = {
+    name: invoice.clinic?.name || "HEALERS INSTITUTION",
+    address: invoice.clinic?.address || "",
+    phone: invoice.clinic?.phone || "",
+    email: invoice.clinic?.email || "",
+  };
 
   const subTotal = Number(invoice.subTotal || 0);
   const discount = Number(invoice.discountAmount || 0);
@@ -63,6 +69,38 @@ const getInvoiceHtml = (invoice, logoBase64) => {
   const total = Number(invoice.totalAmount || 0);
   const paid = Number(invoice.paidAmount || 0);
   const balance = Number(invoice.balanceDue ?? total - paid);
+  const payments = Array.isArray(invoice.payments) ? invoice.payments : [];
+  const paymentMethodsHtml =
+    (invoice.status === "Paid" || invoice.status === "Partially Paid") && paid > 0
+      ? payments.length > 0
+        ? `<div class="payment-methods">
+            ${payments
+              .map(
+                (p) =>
+                  `<div class="pm-line">• ${escapeHtml(p.paymentMethod || "Other")}: ${escapeHtml(money(p.amount))}${p.paidAt ? ` (${escapeHtml(dateText(p.paidAt))})` : ""}${p.reference ? ` · Ref: ${escapeHtml(p.reference)}` : ""}</div>`
+              )
+              .join("")}
+          </div>`
+        : `<div class="payment-methods"><div class="pm-line">Method: Recorded</div></div>`
+      : "";
+  const stampHtml =
+    invoice.status === "Paid" && paidStampBase64
+      ? `<div class="stamp-wrap"><img src="data:image/png;base64,${paidStampBase64}" class="paid-stamp-img" alt="PAID" /></div>`
+      : invoice.status === "Partially Paid"
+        ? `<div class="stamp-wrap">
+             <div class="text-stamp partial-stamp">
+               <div class="text-stamp-main">PARTIALLY PAID</div>
+               <div class="text-stamp-sub">Balance: ${escapeHtml(money(balance))}</div>
+             </div>
+           </div>`
+        : invoice.status === "Cancelled"
+          ? `<div class="stamp-wrap">
+               <div class="text-stamp cancel-stamp">
+                 <div class="text-stamp-main">CANCELLED</div>
+                 ${invoice.cancelledAt ? `<div class="text-stamp-sub">${escapeHtml(dateText(invoice.cancelledAt))}</div>` : ""}
+               </div>
+             </div>`
+          : "";          
 
   const rows = items
     .map((item, index) => {
@@ -309,7 +347,20 @@ const getInvoiceHtml = (invoice, logoBase64) => {
       white-space: pre-wrap;
       overflow-wrap: anywhere;
     }
-
+    .clinic-meta { font-size: 9.5pt; color: #475569; margin-top: 3px; }
+    .totals-wrapper { position: relative; margin: 28px 0 32px; page-break-inside: avoid; display: flex; justify-content: space-between; align-items: center; gap: 18px; }
+    .stamp-wrap { flex: 1; display: flex; justify-content: center; align-items: center; }
+    .paid-stamp-img { width: 128px; height: 128px; object-fit: contain; transform: rotate(-14deg); opacity: 0.9; }
+    .text-stamp { border: 3.5px double; border-radius: 10px; padding: 10px 18px; text-align: center; transform: rotate(-12deg); display: inline-block; }
+    .partial-stamp { border-color: #b45309; color: #b45309; background: rgba(254, 243, 199, 0.45); }
+    .cancel-stamp { border-color: #b91c1c; color: #b91c1c; background: rgba(254, 226, 226, 0.45); }
+    .text-stamp-main { font-size: 14pt; font-weight: 800; letter-spacing: 1.5px; }
+    .text-stamp-sub { font-size: 8.5pt; font-weight: 600; margin-top: 3px; }
+    .payment-methods { margin: -2px 0 8px; padding-left: 4px; color: #475569; font-size: 8.5pt; }
+    .pm-line { margin-top: 2px; }
+    .cancel-reason-box { margin-top: 20px; padding: 12px 14px; border-left: 4px solid #dc2626; background: #fef2f2; border-radius: 6px; page-break-inside: avoid; }
+    .cancel-reason-title { color: #991b1b; font-size: 9.5pt; font-weight: bold; margin-bottom: 4px; }
+    .cancel-reason-text { color: #7f1d1d; font-size: 9.5pt; line-height: 1.5; }
     .footer {
       margin-top: 35px;
       border-top: 1px solid #e2e8f0;
@@ -334,8 +385,10 @@ const getInvoiceHtml = (invoice, logoBase64) => {
       : ""
   }
 
-    <div class="company">${escapeHtml(COMPANY.name)}</div>
-    <div class="address">${escapeHtml(COMPANY.address)}</div>
+    <div class="company">${escapeHtml(clinic.name)}</div>
+    ${clinic.address ? `<div class="address">${escapeHtml(clinic.address)}</div>` : ""}
+    ${clinic.phone ? `<div class="clinic-meta">Phone: ${escapeHtml(clinic.phone)}</div>` : ""}
+    ${clinic.email ? `<div class="clinic-meta">Email: ${escapeHtml(clinic.email)}</div>` : ""}
   </div>
 
     <div>
@@ -429,43 +482,42 @@ const getInvoiceHtml = (invoice, logoBase64) => {
     </tbody>
   </table>
 
-  <div class="totals">
-    <div class="total-row">
-      <span>Sub Total</span>
-      <span>${escapeHtml(money(subTotal))}</span>
-    </div>
-
-    ${
-    discount > 0
-      ? `
-          <div class="total-row">
-            <span>Discount</span>
-            <span>-${escapeHtml(money(discount))}</span>
-          </div>
-        `
-      : ""
-  }
-
-    <div class="total-row">
-      <span>Tax (${Number(invoice.taxPercentage || 0)}%)</span>
-      <span>${escapeHtml(money(tax))}</span>
-    </div>
-
-    <div class="total-row grand">
-      <span>Total</span>
-      <span>${escapeHtml(money(total))}</span>
-    </div>
-
-    <div class="total-row paid">
-      <span>Payment Received</span>
-      <span>-${escapeHtml(money(paid))}</span>
-    </div>
-
-    <div class="total-row due">
-      <span>Balance Due</span>
-      <span>${escapeHtml(money(balance))}</span>
+    <div class="totals-wrapper">
+    ${stampHtml}
+    <div class="totals" style="margin: 0;">
+      <div class="total-row">
+        <span>Sub Total</span>
+        <span>${escapeHtml(money(subTotal))}</span>
+      </div>
+      ${discount > 0 ? `<div class="total-row"><span>Discount</span><span>-${escapeHtml(money(discount))}</span></div>` : ""}
+      <div class="total-row">
+        <span>Tax (${Number(invoice.taxPercentage || 0)}%)</span>
+        <span>${escapeHtml(money(tax))}</span>
+      </div>
+      <div class="total-row grand">
+        <span>Total</span>
+        <span>${escapeHtml(money(total))}</span>
+      </div>
+      <div class="total-row paid">
+        <span>Payment Received</span>
+        <span>-${escapeHtml(money(paid))}</span>
+      </div>
+      ${paymentMethodsHtml}
+      <div class="total-row due">
+        <span>Balance Due</span>
+        <span>${escapeHtml(money(balance))}</span>
+      </div>
     </div>
   </div>
+
+  ${
+    invoice.status === "Cancelled" && invoice.cancellationReason
+      ? `<div class="cancel-reason-box">
+           <div class="cancel-reason-title">Cancellation Reason</div>
+           <div class="cancel-reason-text">${escapeHtml(invoice.cancellationReason)}</div>
+         </div>`
+      : ""
+  }
 
   ${
     invoice.clinicalSummary
@@ -507,7 +559,7 @@ const getInvoiceHtml = (invoice, logoBase64) => {
   }
 
   <div class="footer">
-    ${escapeHtml(COMPANY.name)} •
+    ${escapeHtml(clinic.name)} •
     ${escapeHtml(invoice.invoiceNumber)}
   </div>
 </body>
@@ -518,15 +570,24 @@ const getInvoiceHtml = (invoice, logoBase64) => {
 export const generateInvoicePdf = async (invoice) => {
   const logoAsset = Asset.fromModule(require("../asstes/logo.png"));
   await logoAsset.downloadAsync();
-
   const logoUri = logoAsset.localUri || logoAsset.uri;
-  if (!logoUri) throw new Error("Logo file could not be loaded.");
+  const logoBase64 = logoUri
+    ? await FileSystem.readAsStringAsync(logoUri, { encoding: FileSystem.EncodingType.Base64 })
+    : "";
 
-  const logoBase64 = await FileSystem.readAsStringAsync(logoUri, {
-    encoding: FileSystem.EncodingType.Base64,
-  });
+  let paidStampBase64 = "";
+  if (invoice.status === "Paid") {
+    const stampAsset = Asset.fromModule(require("../asstes/paid_stamp.png"));
+    await stampAsset.downloadAsync();
+    const stampUri = stampAsset.localUri || stampAsset.uri;
+    if (stampUri) {
+      paidStampBase64 = await FileSystem.readAsStringAsync(stampUri, {
+        encoding: FileSystem.EncodingType.Base64,
+      });
+    }
+  }
 
-  const html = getInvoiceHtml(invoice, logoBase64);
+  const html = getInvoiceHtml(invoice, logoBase64, paidStampBase64);
 
   const result = await Print.printToFileAsync({
     html,

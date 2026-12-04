@@ -269,14 +269,18 @@ export const deleteBatchSession = (batchId, assignmentId, sessionId) =>
     .delete(`/admin/batches/${batchId}/assignments/${assignmentId}/sessions/${sessionId}`)
     .then((r) => r.data);
 
-export const getAllPackages = async (page = 1, limit = 5, search = "") => {
-  const res = await apiClient.get("/admin/packages", { params: { page, limit, search } });
+export const getAllPackages = async (page = 1, limit = 5, search = "", type = '') => {
+  const res = await apiClient.get("/admin/packages", { params: { page, limit, search, type } });
   return res.data;
 };
 
 export const getPackageById = (packageId) =>
   apiClient
     .get(`/admin/packages/${packageId}`)
+    .then((res) => res.data);
+export const getAvailablePackageServices = () =>
+  apiClient
+    .get(`/admin/packages/available-services`)
     .then((res) => res.data);
 
 export const createPackage = (body) =>
@@ -468,14 +472,14 @@ export const downloadInvoicePdfApi = (invoiceId) =>
     },
   });
 
-export const updateInvoiceStatusApi = async (invoiceId, status) => {
+export const updateInvoiceStatusApi = async (invoiceId, status, extra = {}) => {
   const response = await apiClient.patch(
     `/admin_invoice/invoice/${invoiceId}/status`,
     {
       status,
+      ...extra,
     },
   );
-
   return response.data;
 };
 
@@ -542,5 +546,14 @@ export const getAdminAttendanceApi = (params) => {
 };
 export const updateAdminAttendanceApi = async (payload) => {
   const res = await apiClient.patch("/admin/attendance", payload);
+  return res.data;
+};
+export const getSessionFeeInfo = async (childId, therapistId, billingMonth) => {
+  const res = await apiClient.get(`/admin/children/${childId}/session-fee-info`, {
+    params: {
+      therapistId,
+      ...(billingMonth ? { billingMonth } : {}),
+    },
+  });
   return res.data;
 };

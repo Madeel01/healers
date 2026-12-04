@@ -100,18 +100,21 @@ const appointmentSchema = new mongoose.Schema(
       type: Date,
       default: null,
     },
-    therapist_attendance: {
+    feeType: {
       type: String,
-      enum: [
-        "pending",
-        "present",
-        "absent",
-        "cancel",
-        "postponed",
-      ],
-      default: "pending",
+      enum: ["per-session", "per-month", null],
+      default: null,
     },
-
+    fee: {
+      type: Number,
+      min: [0, "Fee cannot be negative."],
+      default: null,
+    },
+    packageId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "Package", 
+      default: null,
+    },
     therapist_attendance_marked_at: {
       type: Date,
       default: null,

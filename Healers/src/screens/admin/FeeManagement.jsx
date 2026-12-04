@@ -321,7 +321,7 @@ export default function FeeManagementScreen({ navigation }) {
 
                     <Text style={styles.feePrice}>
                       PKR {Number(item.price || 0).toLocaleString()}
-                      {" • Monthly"}
+                      {` • ${item.type === 'per-session' ?"Session":"Monthly"}`}
                     </Text>
                   </View>
 

@@ -48,6 +48,13 @@ const systemSettingSchema = new mongoose.Schema(
       enum: ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"],
       default: ["Mon", "Tue", "Wed", "Thu", "Fri"],
     },
+    sessionFees: {
+      "30":  { type: Number, min: [0, "Fee cannot be negative."], default: 0 },
+      "45":  { type: Number, min: [0, "Fee cannot be negative."], default: 0 },
+      "60":  { type: Number, min: [0, "Fee cannot be negative."], default: 0 },
+      "90":  { type: Number, min: [0, "Fee cannot be negative."], default: 0 },
+      "120": { type: Number, min: [0, "Fee cannot be negative."], default: 0 },
+    },
     singletonKey: { type: String, default: "main", unique: true, immutable: true },
   },
   { timestamps: true }

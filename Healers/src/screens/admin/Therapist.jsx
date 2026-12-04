@@ -31,11 +31,13 @@ import {
   getUsersByRole,
   therapistUsers,
   updateTherapist,
+  getSettings,
 } from "../../api/admin/api";
 import { AuthContext } from "../../context/AuthContext";
 import { colors, commonStyles, fonts } from "../../styles/theme";
 import { fontSize, hp, wp } from "../../utils/responsive";
-
+const DURATIONS = ["30", "45","60", "90", "120"];
+const EMPTY_FEES = { "30": "", "45": "", "60": "", "90": "", "120": "" };
 const AVATAR_COLORS = [
   "#0B4A6F",
   "#7C3AED",
@@ -185,6 +187,8 @@ export default function TherapistsScreen({ navigation }) {
   const [assignLoading, setAssignLoading] = useState(false);
   const [assigning, setAssigning] = useState(false);
   const [password, setPassword] = useState("");
+  const [sessionFees, setSessionFees] = useState(EMPTY_FEES);
+  const [systemFees, setSystemFees] = useState(EMPTY_FEES);
   const [confirmPassword, setConfirmPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
   const [showConfirmPassword, setShowConfirmPassword] = useState(false);
@@ -226,6 +230,7 @@ export default function TherapistsScreen({ navigation }) {
     setPassword("");
     setConfirmPassword("");
     setPhoneTouched(false);
+    setSessionFees(EMPTY_FEES);
   };
 
   const openAddModal = () => {
@@ -253,6 +258,22 @@ export default function TherapistsScreen({ navigation }) {
 
     servicesData();
   }, [refreshing, loading]);
+  useEffect(() => {
+    if (!isAddModalOpen) return;
+
+    const loadSystemFees = async () => {
+      try {
+        const res = await getSettings();
+        if (res?.success) {
+          setSystemFees({ ...EMPTY_FEES, ...(res.data?.sessionFees || {}) });
+        }
+      } catch (error) {
+        console.log("Failed to load system fees:", error);
+      }
+    };
+
+    loadSystemFees();
+  }, [isAddModalOpen]);
   const openEditModal = (therapist) => {
     setEditingTherapistId(therapist.id);
 
@@ -274,6 +295,12 @@ export default function TherapistsScreen({ navigation }) {
     setShowPassword(false);
     setShowConfirmPassword(false);
     setActiveMenuId(null);
+    setSessionFees(
+      DURATIONS.reduce((acc, d) => {
+        const fee = therapist.sessionFees?.[d];
+        return { ...acc, [d]: fee === null || fee === undefined ? "" : String(fee) };
+      }, {}),
+    );
     setIsAddModalOpen(true);
   };
 
@@ -420,6 +447,16 @@ export default function TherapistsScreen({ navigation }) {
       address: newTherapist.address,
       ...((!isEditMode || password) && { password }),
       isActive: newTherapist.isActive ?? true,
+      sessionFees: DURATIONS.reduce((acc, d) => {
+        const typed = sessionFees[d];
+        const system = Number(systemFees[d]);
+
+        let value = null;
+        if (typed !== "") value = Number(typed);
+        else if (system > 0) value = system;
+
+        return { ...acc, [d]: value };
+      }, {}),
     };
 
     try {
@@ -575,6 +612,7 @@ export default function TherapistsScreen({ navigation }) {
           address: therapist.address || "",
           isActive: therapist.isActive ?? true,
           conversationId: therapist.conversationId ?? null,
+          sessionFees: therapist.sessionFees || null,
         };
       });
       setTherapists((prev) =>
@@ -844,6 +882,10 @@ export default function TherapistsScreen({ navigation }) {
     }
     setPhoneTouched(true);
     setNewTherapist({ ...newTherapist, phone: value });
+  };
+  const setFee = (duration, value) => {
+    const clean = value.replace(/[^0-9]/g, "");
+    setSessionFees((prev) => ({ ...prev, [duration]: clean }));
   };
   const handleLoginAsTherapist = async (therapist) => {
     if (!therapist?.id || loginLoadingId) return;
@@ -1613,7 +1655,36 @@ export default function TherapistsScreen({ navigation }) {
                     </Text>
                   </TouchableOpacity>
                 </View>
+                <Text style={styles.fieldLabel}>Session Fees (Optional)</Text>
+                <Text style={styles.helper}>
+                  Leave empty to use the system price shown in grey.
+                </Text>
 
+                <View style={styles.feeGrid}>
+                  {DURATIONS.map((d) => (
+                    <View key={d} style={styles.feeTile}>
+                      <View style={styles.feeTileHeader}>
+                        <Feather name="clock" size={14} color={colors.primary} />
+                        <Text style={styles.feeDuration}>{d} min</Text>
+                      </View>
+
+                      <View style={styles.feeInputRow}>
+                        <Text style={styles.feeCurrency}>Rs</Text>
+                        <TextInput
+                          style={styles.feeInput}
+                          value={sessionFees[d]}
+                          onChangeText={(text) => setFee(d, text)}
+                          placeholder={
+                            Number(systemFees[d]) > 0 ? String(systemFees[d]) : "Default"
+                          }
+                          placeholderTextColor="#94A3B8"
+                          keyboardType="number-pad"
+                          maxLength={7}
+                        />
+                      </View>
+                    </View>
+                  ))}
+                </View>
                 <Text style={styles.fieldLabel}>Status</Text>
 
                 <SegmentedToggle
@@ -2294,7 +2365,7 @@ const styles = StyleSheet.create({
     borderTopLeftRadius: 28,
     borderTopRightRadius: 28,
     padding: 24,
-    maxHeight: "85%",
+    maxHeight: "90%",
   },
   modalHeader: {
     flexDirection: "row",
@@ -2741,5 +2812,51 @@ const styles = StyleSheet.create({
     fontSize: fontSize(14),
     color: "#0F172A",
     fontFamily: fonts.medium,
+  },
+  feeGrid: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    justifyContent: "space-between",
+    rowGap: 12,
+    marginTop: 8,
+    marginBottom: 8,
+  },
+  feeTile: {
+    width: "48%",
+    backgroundColor: "#F8FAFC",
+    borderWidth: 1,
+    borderColor: "#E2E8F0",
+    borderRadius: wp(14),
+    padding: 12,
+  },
+  feeTileHeader: { flexDirection: "row", alignItems: "center", gap: 6 },
+  feeDuration: {
+    fontSize: fontSize(13),
+    fontFamily: fonts.semiBold,
+    color: "#475569",
+  },
+  feeInputRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    height: hp(44),
+    marginTop: 10,
+    paddingHorizontal: 10,
+    backgroundColor: "#FFFFFF",
+    borderWidth: 1,
+    borderColor: "#CBD5E1",
+    borderRadius: wp(10),
+  },
+  feeCurrency: {
+    fontSize: fontSize(13),
+    fontFamily: fonts.semiBold,
+    color: colors.primary,
+    marginRight: 6,
+  },
+  feeInput: {
+    flex: 1,
+    padding: 0,
+    fontSize: fontSize(15),
+    fontFamily: fonts.semiBold,
+    color: "#0F172A",
   },
 });

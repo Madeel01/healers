@@ -82,7 +82,6 @@ export default function LoginScreen() {
       await login(response.token, response.user);
       Alert.alert("Success", "Logged in successfully!");
     } catch (error) {
-      console.log(error,"eeee")
       const errorMsg = error.response?.data?.message
         || error.message
         || "Invalid credentials or connection issue.";

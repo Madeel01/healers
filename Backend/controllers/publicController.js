@@ -6,6 +6,9 @@ const TherapistAvailability = require("../models/TherapistAvailability");
 const Scheduling = require("../models/Scheduling");
 const LeaveRequest = require("../models/LeaveRequest");
 const SystemSetting = require("../models/SystemSetting");
+const bcrypt = require("bcryptjs");
+const { calcAge } = require("../utils/childDocuments");
+
 
 const escapeRegex = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const SESSION_TIMES = [30, 45, 60, 90, 120];
@@ -231,6 +234,13 @@ const computeFreeSlots = async ({
         ? "All times on this date are booked."
         : "",
   };
+};
+const normalizeName = (name) => name?.trim().replace(/\s+/g, " ").toLowerCase();
+const normalizeCnic = (v = "") => {
+  const d = String(v).replace(/\D/g, "");
+  return d.length === 13
+    ? `${d.slice(0, 5)}-${d.slice(5, 12)}-${d.slice(12)}`
+    : null;
 };
 
 
@@ -485,6 +495,184 @@ exports.getTherapistAvailableSlots = async (req, res) => {
     return res.status(500).json({
       success: false,
       message: "Failed to load available slots.",
+    });
+  }
+};
+exports.verifyUser = async (req, res) => {
+  try {
+    const { email } = req.body;
+
+    if (!email) {
+      return res.status(400).json({
+        success: false,
+        message: "Email is required",
+      });
+    }
+
+    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+    if (!emailRegex.test(email)) {
+      return res.status(400).json({
+        success: false,
+        message: "Please provide a valid email address",
+      });
+    }
+
+    const user = await User.findOne({
+      email: email.toLowerCase().trim(),
+    });
+
+    if (!user) {
+      return res.status(404).json({
+        success: false,
+        message: "User not found",
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: "User verified successfully",
+      user: {
+        _id: user._id,
+        name: user.name,
+        email: user.email,
+      },
+    });
+
+  } catch (error) {
+    console.error("Verify User Error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Internal server error",
+    });
+  }
+};
+exports.createUser = async (req, res) => {
+  try {
+    const {
+      fullName, fatherName, fatherCnic, dateOfBirth, gender, diagnosis,
+      email, phone, password, packageId, discountedPrice, isActive, documents, address,
+    } = req.body;
+
+    const cleanEmail = typeof email === "string" ? email.trim().toLowerCase() : "";
+
+    if (!fullName?.trim() || !cleanEmail || !password || !fatherName || !fatherCnic) {
+      return res.status(400).json({
+        success: false,
+        message: "fullName, email, fatherName, fatherCnic and password are required.",
+      });
+    }
+    if (!/^\S+@\S+\.\S+$/.test(cleanEmail)) {
+      return res.status(400).json({ success: false, message: "Enter a valid email address." });
+    }
+    let normalizedPhone = "";
+
+    if (phone && phone.trim()) {
+      const phoneTrimmed = phone.trim();
+      const phoneRegex = /^(03\d{9}|\+923\d{9})$/;
+
+      if (!phoneRegex.test(phoneTrimmed)) {
+        return res.status(400).json({
+          success: false,
+          message: "Phone number must be in 03011234567 or +923011234567 format.",
+        });
+      }
+
+      normalizedPhone = phoneTrimmed.startsWith("+92")
+        ? "0" + phoneTrimmed.slice(3)
+        : phoneTrimmed;
+    }
+    let dob = null;
+
+    if (dateOfBirth) {
+      dob = new Date(dateOfBirth);
+
+      if (isNaN(dob.getTime()) || dob > new Date()) {
+        return res.status(400).json({
+          success: false,
+          message: "Enter a valid date of birth.",
+        });
+      }
+    }
+
+    const cnic = normalizeCnic(fatherCnic);
+    if (!cnic) {
+      return res.status(400).json({ success: false, message: "CNIC must be 13 digits." });
+    }
+
+    const [existParent, hashedPassword] = await Promise.all([
+      User.findOne({ fatherCnic: cnic, role: "Child" }).select("fatherName").lean(),
+      bcrypt.hash(password, 10),
+    ]);
+
+    if (existParent && normalizeName(existParent.fatherName) !== normalizeName(fatherName)) {
+      return res.status(409).json({
+        success: false,
+        message: "This parent CNIC already exists with a different parent name.",
+      });
+    }
+
+    const child = await User.create({
+      fullName: fullName.trim(),
+      fatherName,
+      fatherCnic: cnic,
+      dateOfBirth: dob,
+      age: dob ? calcAge(dob) : null,
+      email: cleanEmail,
+      password: hashedPassword,
+      role: "Child",
+      agreeTerms: true,
+      isActive: true,
+    });
+    const data = child.toObject();
+    delete data.password;
+    const html = `
+        <div style="font-family: Arial, sans-serif; max-width: 600px; margin: auto; padding: 24px; color: #333;">
+          <h2 style="color: #2563eb;">Welcome to Healer!</h2>
+
+          <p>Dear ${fullName},</p>
+
+          <p>
+            Your account has been successfully created.
+            You can now use your registered credentials to access your account.
+          </p>
+
+          <div style="background: #f3f4f6; padding: 16px; border-radius: 8px;">
+            <p><strong>Name:</strong> ${fullName}</p>
+            <p><strong>Email:</strong> ${email}</p>
+            <p><strong>Password:</strong> ${password}</p>
+          </div>
+
+          <p>If you need assistance, please contact our support team.</p>
+
+          <p>Best regards,<br/>Healer Team</p>
+        </div>
+      `
+    await sendEmail({
+      to: child.email,
+      subject: "Your Account Has Been Created - Healer",
+      html: html,
+    });
+    return res.status(201).json({
+      success: true,
+      message: "Child created successfully.",
+      data,
+    });
+  } catch (error) {
+    console.error("Create Child Error:", error);
+
+    if (error.code === 11000) {
+      const field = Object.keys(error.keyPattern || {})[0];
+      return res.status(409).json({
+        success: false,
+        message: `A user with this ${field} already exists.`,
+      });
+    }
+    return res.status(500).json({
+      success: false,
+      message: "Failed to create child.",
+      error: error.message,
     });
   }
 };

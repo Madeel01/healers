@@ -21,6 +21,7 @@ import {
   createPackage,
   getPackageById,
   updatePackage,
+  getAvailablePackageServices,
 } from '../../api/admin/api';
 import {
   colors,
@@ -44,6 +45,28 @@ export default function AddNewPackageScreen({
   const [rate, setRate] = useState("");
   const [saving, setSaving] = useState(false);
   const [loadingPackage, setLoadingPackage] = useState(false);
+
+  const [type, setType] = useState("per-month");
+  const [services, setServices] = useState([]);
+  const [selectedService, setSelectedService] = useState(null);
+  const [loadingServices, setLoadingServices] = useState(false);
+
+  const isSession = type === "per-session";
+
+  useEffect(() => {
+    if (isEditMode) return;
+    (async () => {
+      try {
+        setLoadingServices(true);
+        const res = await getAvailablePackageServices();
+        if (res?.success) setServices(res.data || []);
+      } catch (e) {
+        Alert.alert("Error", "Failed to load services.");
+      } finally {
+        setLoadingServices(false);
+      }
+    })();
+  }, [isEditMode]);
 
   const fetchPackage = useCallback(async () => {
     if (!isEditMode) {
@@ -69,6 +92,15 @@ export default function AddNewPackageScreen({
           ? String(response.data.price)
           : "",
       );
+      setType(response.data.type || "per-month");
+      if (response.data.serviceId) {
+        setSelectedService({
+          id: response.data.serviceId._id,
+          label: response.data.serviceId.label,
+          color: response.data.serviceId.color,
+          bg: response.data.serviceId.bg,
+        });
+      }
     } catch (error) {
       console.log(
         "getPackageById error:",
@@ -89,18 +121,19 @@ export default function AddNewPackageScreen({
   }, [fetchPackage]);
 
   const validateForm = () => {
-    if (!packageName.trim()) {
+    if (!isSession && !packageName.trim()) {
       Alert.alert("Validation", "Package name is required.");
       return false;
     }
-
-    const price = Number(rate);
-
-    if (!rate.trim() || !Number.isFinite(price) || price <= 0) {
-      Alert.alert("Validation", "Please enter a valid monthly rate.");
+    if (isSession && !selectedService) {
+      Alert.alert("Validation", "Please select a service.");
       return false;
     }
-
+    const price = Number(rate);
+    if (!rate.trim() || !Number.isFinite(price) || price <= 0) {
+      Alert.alert("Validation", "Please enter a valid rate.");
+      return false;
+    }
     return true;
   };
 
@@ -112,11 +145,9 @@ export default function AddNewPackageScreen({
     try {
       setSaving(true);
 
-      const payload = {
-        name: packageName.trim(),
-        type: "per-month",
-        price: Number(rate),
-      };
+      const payload = isSession
+            ? { type, serviceId: selectedService.id, price: Number(rate) }
+            : { type, name: packageName.trim(), price: Number(rate) };
 
       const response = isEditMode
         ? await updatePackage(packageId, payload)
@@ -175,21 +206,87 @@ export default function AddNewPackageScreen({
         keyboardShouldPersistTaps="handled"
       >
         <View style={styles.card}>
-          <Text style={styles.inputLabel}>Package Name</Text>
+          {!isEditMode && (
+            <>
+              <Text style={styles.inputLabel}>Package Type</Text>
+              <View style={styles.typeRow}>
+                {[
+                  { label: "Per Month", value: "per-month" },
+                  { label: "Per Session", value: "per-session" },
+                ].map((opt) => {
+                  const on = type === opt.value;
+                  return (
+                    <TouchableOpacity
+                      key={opt.value}
+                      style={[styles.typeChip, on && styles.typeChipOn]}
+                      onPress={() => {
+                        setType(opt.value);
+                        setSelectedService(null);
+                      }}
+                    >
+                      <Text style={[styles.typeChipText, on && styles.typeChipTextOn]}>
+                        {opt.label}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </View>
+            </>
+          )}
+          {isSession ? (
+            <>
+              <Text style={styles.inputLabel}>Service</Text>
+              {isEditMode ? (
+                <View style={[styles.serviceBadge, { backgroundColor: selectedService?.bg }]}>
+                  <Text style={[styles.serviceBadgeText, { color: selectedService?.color }]}>
+                    {selectedService?.label}
+                  </Text>
+                </View>
+              ) : loadingServices ? (
+                <ActivityIndicator color={colors.primary} />
+              ) : services.length === 0 ? (
+                <Text style={styles.helperText}>
+                  Every active service already has a per-session package.
+                </Text>
+              ) : (
+                <View style={styles.serviceWrap}>
+                  {services.map((s) => {
+                    const on = selectedService?.id === s.id;
+                    return (
+                      <TouchableOpacity
+                        key={s.id}
+                        onPress={() => setSelectedService(s)}
+                        style={[
+                          styles.serviceBadge,
+                          { backgroundColor: s.bg, borderColor: on ? s.color : "transparent" },
+                        ]}
+                      >
+                        <Text style={[styles.serviceBadgeText, { color: s.color }]}>{s.label}</Text>
+                      </TouchableOpacity>
+                    );
+                  })}
+                </View>
+              )}
+            </>
+          ) : (
+            <>
+              <Text style={styles.inputLabel}>Package Name</Text>
+              <TextInput
+                style={styles.textInput}
+                placeholder="e.g., Behavioral Therapy Basic"
+                placeholderTextColor="#94A3B8"
+                value={packageName}
+                onChangeText={setPackageName}
+              />
+            </>
+          )}
 
-          <TextInput
-            style={styles.textInput}
-            placeholder="e.g., Behavioral Therapy Basic"
-            placeholderTextColor="#94A3B8"
-            value={packageName}
-            onChangeText={setPackageName}
-          />
-
-          <Text style={styles.inputLabel}>Monthly Rate (PKR)</Text>
+          <Text style={styles.inputLabel}>
+            {isSession ? "Rate per Session (PKR)" : "Monthly Rate (PKR)"}
+          </Text>
 
           <View style={styles.rateInputContainer}>
             <Text style={styles.currencyPrefix}>Rs.</Text>
-
             <TextInput
               style={styles.rateTextInput}
               placeholder="0.00"
@@ -198,8 +295,7 @@ export default function AddNewPackageScreen({
               value={rate}
               onChangeText={setRate}
             />
-
-            <Text style={styles.rateSuffix}>/ month</Text>
+            <Text style={styles.rateSuffix}>{isSession ? "/ session" : "/ month"}</Text>
           </View>
 
           <Text style={styles.helperText}>
@@ -356,8 +452,8 @@ const styles = StyleSheet.create({
 
   cancelBtn: {
     flex: 1,
-    borderWidth: 1,
-    borderColor: colors.blackFont,
+    borderWidth: 1.5,
+    borderColor: colors.primary,
     borderRadius: wp(12),
     paddingVertical: hp(10),
     alignItems: "center",
@@ -391,4 +487,18 @@ const styles = StyleSheet.create({
     color: "#FFFFFF",
     lineHeight: 24,
   },
+  typeRow: { flexDirection: "row", gap: 8, marginBottom: 14 },
+  typeChip: {
+    paddingHorizontal: wp(16), paddingVertical: 9, borderRadius: wp(20),
+    backgroundColor: "#F1F5F9", borderWidth: 1, borderColor: "#E2E8F0",
+  },
+  typeChipOn: { backgroundColor: "#0B4A6F", borderColor: "#0B4A6F" },
+  typeChipText: { fontSize: fontSize(12), fontFamily: fonts.medium, color: "#475569" },
+  typeChipTextOn: { color: "#FFFFFF" },
+  serviceWrap: { flexDirection: "row", flexWrap: "wrap", gap: 8, marginBottom: 14 },
+  serviceBadge: {
+    alignSelf: "flex-start", borderRadius: wp(20), borderWidth: 2,
+    borderColor: "transparent", paddingHorizontal: wp(12), paddingVertical: hp(6),
+  },
+  serviceBadgeText: { fontSize: fontSize(12), fontFamily: fonts.semiBold, lineHeight: 16 },
 });

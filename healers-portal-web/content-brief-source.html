@@ -1,0 +1,806 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Healers Institution — Content Creation &amp; Data Gathering Brief</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Poppins:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+  <style>
+    @page {
+      size: A4 portrait;
+      margin: 13mm 14mm 15mm 14mm;
+    }
+
+    :root {
+      --primary: #005086;
+      --navy: #101C36;
+      --teal: #006B58;
+      --teal-bright: #35A391;
+      --mint: #8BF6D9;
+      --bg: #F7FAFD;
+      --ink: #1E293B;
+      --muted: #475569;
+      --subtle: #64748B;
+      --border: #DCE7F0;
+      --amber-bg: #FEF3C7;
+      --amber-ink: #92400E;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    html, body {
+      font-family: "Poppins", "Segoe UI", Arial, sans-serif;
+      color: var(--ink);
+      font-size: 9.4pt;
+      line-height: 1.52;
+      -webkit-print-color-adjust: exact;
+      print-color-adjust: exact;
+      background: #FFFFFF;
+    }
+
+    /* Cover Banner */
+    .cover-banner {
+      background: linear-gradient(135deg, var(--navy) 0%, var(--primary) 62%, var(--teal) 100%);
+      color: #FFFFFF;
+      border-radius: 14px;
+      padding: 24px 26px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 20px;
+      margin-bottom: 18px;
+    }
+
+    .cover-left {
+      flex: 1;
+    }
+
+    .cover-pill {
+      display: inline-block;
+      background: rgba(139, 246, 217, 0.2);
+      color: var(--mint);
+      font-size: 7.6pt;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      padding: 4px 10px;
+      border-radius: 999px;
+      margin-bottom: 8px;
+    }
+
+    .cover-title {
+      font-size: 18.5pt;
+      font-weight: 800;
+      line-height: 1.18;
+      margin-bottom: 6px;
+    }
+
+    .cover-sub {
+      font-size: 9pt;
+      opacity: 0.9;
+      max-width: 440px;
+    }
+
+    .cover-logo-box {
+      background: #FFFFFF;
+      border-radius: 14px;
+      padding: 8px;
+      width: 82px;
+      height: 82px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+
+    .cover-logo-box img {
+      width: 68px;
+      height: 68px;
+      object-fit: contain;
+    }
+
+    /* Meta strip */
+    .meta-strip {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 10px;
+      margin-bottom: 18px;
+    }
+
+    .meta-card {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 9px 11px;
+    }
+
+    .meta-card small {
+      display: block;
+      font-size: 7pt;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--subtle);
+      font-weight: 600;
+    }
+
+    .meta-card strong {
+      font-size: 8.5pt;
+      color: var(--navy);
+      font-weight: 700;
+    }
+
+    /* Section Headings */
+    h2 {
+      font-size: 12.2pt;
+      font-weight: 800;
+      color: var(--navy);
+      margin: 18px 0 8px;
+      padding-bottom: 5px;
+      border-bottom: 2px solid var(--primary);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      page-break-after: avoid;
+    }
+
+    h2 .sec-num {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      background: var(--primary);
+      color: #FFFFFF;
+      font-size: 8.2pt;
+      width: 22px;
+      height: 22px;
+      border-radius: 6px;
+      flex-shrink: 0;
+    }
+
+    h3 {
+      font-size: 9.8pt;
+      font-weight: 700;
+      color: var(--primary);
+      margin: 12px 0 5px;
+      page-break-after: avoid;
+    }
+
+    p {
+      margin-bottom: 7px;
+      color: var(--muted);
+    }
+
+    /* Callouts */
+    .callout {
+      background: #EFF8F5;
+      border-left: 3.5px solid var(--teal);
+      border-radius: 0 9px 9px 0;
+      padding: 10px 13px;
+      margin: 10px 0 12px;
+      page-break-inside: avoid;
+    }
+
+    .callout.amber {
+      background: #FFFBEB;
+      border-left-color: #D97706;
+    }
+
+    .callout.blue {
+      background: #EDF5FB;
+      border-left-color: var(--primary);
+    }
+
+    .callout > strong:first-child {
+      display: block;
+      color: var(--navy);
+      font-size: 9pt;
+      margin-bottom: 2px;
+    }
+
+    /* Two-column grid */
+    .grid-2 {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 12px;
+      margin: 8px 0 12px;
+      page-break-inside: avoid;
+    }
+
+    .card {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 11px 13px;
+      page-break-inside: avoid;
+    }
+
+    .card h4 {
+      font-size: 9.2pt;
+      color: var(--navy);
+      margin-bottom: 4px;
+    }
+
+    .card ul {
+      padding-left: 15px;
+      color: var(--muted);
+      font-size: 8.5pt;
+    }
+
+    .card li {
+      margin-bottom: 3px;
+    }
+
+    /* Brand Swatches */
+    .swatches {
+      display: grid;
+      grid-template-columns: repeat(5, 1fr);
+      gap: 8px;
+      margin: 8px 0 12px;
+      page-break-inside: avoid;
+    }
+
+    .swatch {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow: hidden;
+      background: #FFFFFF;
+    }
+
+    .swatch-bar {
+      height: 26px;
+    }
+
+    .swatch-info {
+      padding: 5px 7px;
+      font-size: 7.4pt;
+    }
+
+    .swatch-info strong {
+      display: block;
+      color: var(--navy);
+    }
+
+    .swatch-info span {
+      color: var(--subtle);
+      font-family: Consolas, monospace;
+    }
+
+    /* Tables */
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 8px 0 14px;
+      font-size: 8.3pt;
+    }
+
+    thead {
+      display: table-header-group;
+    }
+
+    tr {
+      page-break-inside: avoid;
+    }
+
+    th {
+      background: var(--primary);
+      color: #FFFFFF;
+      text-align: left;
+      padding: 7px 9px;
+      font-weight: 600;
+      font-size: 8pt;
+    }
+
+    td {
+      padding: 7px 9px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+      color: var(--ink);
+    }
+
+    tbody tr:nth-child(even) {
+      background: #F9FCFE;
+    }
+
+    .badge {
+      display: inline-block;
+      padding: 2px 7px;
+      border-radius: 999px;
+      font-size: 7.1pt;
+      font-weight: 700;
+      white-space: nowrap;
+    }
+
+    .badge-req {
+      background: #FEE2E2;
+      color: #991B1B;
+    }
+
+    .badge-rec {
+      background: #FEF3C7;
+      color: #92400E;
+    }
+
+    .badge-ok {
+      background: #D1FAE5;
+      color: #065F46;
+    }
+
+    .checkbox-cell {
+      width: 24px;
+      text-align: center;
+      font-size: 11pt;
+      color: var(--primary);
+    }
+
+    .page-break {
+      page-break-before: always;
+    }
+
+    /* Folder tree */
+    .folder-box {
+      background: var(--navy);
+      color: #E2E8F0;
+      border-radius: 10px;
+      padding: 12px 15px;
+      font-family: Consolas, "Courier New", monospace;
+      font-size: 8.1pt;
+      line-height: 1.55;
+      white-space: pre;
+      margin: 8px 0 12px;
+      page-break-inside: avoid;
+    }
+
+    .folder-box .hl {
+      color: var(--mint);
+      font-weight: 700;
+    }
+
+    /* Sign-off footer */
+    .signoff-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 12px;
+      margin-top: 12px;
+      page-break-inside: avoid;
+    }
+
+    .signoff-box {
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 10px 12px;
+      background: var(--bg);
+    }
+
+    .signoff-box small {
+      display: block;
+      font-size: 7.3pt;
+      color: var(--subtle);
+      text-transform: uppercase;
+      margin-bottom: 18px;
+    }
+
+    .signoff-line {
+      border-top: 1px dashed #94A3B8;
+      padding-top: 4px;
+      font-size: 7.6pt;
+      color: var(--muted);
+    }
+
+    .doc-footer {
+      margin-top: 16px;
+      padding-top: 8px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      justify-content: space-between;
+      font-size: 7.5pt;
+      color: var(--subtle);
+    }
+  </style>
+</head>
+<body>
+
+  <!-- ======================== COVER / HEADER ======================== -->
+  <div class="cover-banner">
+    <div class="cover-left">
+      <div class="cover-pill">Content Creation &amp; Asset Gathering Brief</div>
+      <div class="cover-title">Healers Institution — Website, App Launch &amp; Privacy Policy Data Guide</div>
+      <div class="cover-sub">
+        A structured checklist prepared directly from the Healers software codebase so our content
+        creator can collect verified copy, clinic facts, photography, testimonials, and legal
+        approvals for the new Landing Page and Privacy Policy.
+      </div>
+    </div>
+    <div class="cover-logo-box">
+      <img src="assets/logo-hd.png" alt="Healers Institution Logo" />
+    </div>
+  </div>
+
+  <div class="meta-strip">
+    <div class="meta-card">
+      <small>Organization</small>
+      <strong>Healers Institution</strong>
+    </div>
+    <div class="meta-card">
+      <small>Campus Location</small>
+      <strong>12-K, Gulberg III, Lahore</strong>
+    </div>
+    <div class="meta-card">
+      <small>Mobile App ID</small>
+      <strong>com.airebsolutions.Healers</strong>
+    </div>
+    <div class="meta-card">
+      <small>Deliverables Covered</small>
+      <strong>Landing Page &amp; Privacy Policy</strong>
+    </div>
+  </div>
+
+  <div class="callout blue">
+    <strong>How to Use This Brief</strong>
+    Our engineering review of the Healers Mobile App (iOS/Android) and Backend API has already built
+    the full Landing Page (<code>index.html</code>) and Privacy Policy (<code>privacy-policy.html</code>)
+    using real features from the platform. Yellow highlighted tags on those pages mark the exact
+    real-world business details, stories, photos, and legal confirmations we need <strong>you</strong>
+    to collect from Healers Institution management and clinical leads.
+  </div>
+
+  <!-- ======================== SECTION 1: PRODUCT & BRAND OVERVIEW ======================== -->
+  <h2><span class="sec-num">1</span> Project Overview &amp; Brand Identity (From App Codebase)</h2>
+  <p>
+    <strong>Healers Institution</strong> is a multidisciplinary pediatric developmental therapy
+    center in Lahore supported by a custom iOS &amp; Android application (<strong>Healers</strong>)
+    connecting three groups: <strong>Parents/Families</strong>, <strong>Therapists</strong>, and
+    <strong>Clinic Administrators/Managers</strong>.
+  </p>
+
+  <div class="grid-2">
+    <div class="card">
+      <h4>5 Clinical Departments Built Into the System</h4>
+      <ul>
+        <li><strong>Speech Therapy Department</strong> (Language, articulation, pragmatics)</li>
+        <li><strong>ABA Therapy</strong> (Applied Behavior Analysis &amp; autism support)</li>
+        <li><strong>Occupational Therapy</strong> (Sensory integration, fine motor, daily skills)</li>
+        <li><strong>Physiotherapy</strong> (Gross motor, balance, mobility rehab)</li>
+        <li><strong>Inclusive Education</strong> (IEPs, school readiness, socialization)</li>
+      </ul>
+    </div>
+    <div class="card">
+      <h4>Key App Features to Highlight in Marketing Copy</h4>
+      <ul>
+        <li>Live session schedules, attendance &amp; sibling CNIC profile switching</li>
+        <li>Therapist feedback with child mood tags &amp; two-way parent replies</li>
+        <li>Weekly therapy highlight videos uploaded privately for parents</li>
+        <li>Quarterly (Q1–Q4) progress reports &amp; goal percentages (0–100%)</li>
+        <li>Direct chat, support tickets, push alerts &amp; downloadable PDF invoices</li>
+      </ul>
+    </div>
+  </div>
+
+  <h3>Brand Colors, Typography &amp; Voice Guidelines</h3>
+  <div class="swatches">
+    <div class="swatch">
+      <div class="swatch-bar" style="background:#005086;"></div>
+      <div class="swatch-info"><strong>Primary Blue</strong><span>#005086</span></div>
+    </div>
+    <div class="swatch">
+      <div class="swatch-bar" style="background:#006B58;"></div>
+      <div class="swatch-info"><strong>Healing Teal</strong><span>#006B58</span></div>
+    </div>
+    <div class="swatch">
+      <div class="swatch-bar" style="background:#35A391;"></div>
+      <div class="swatch-info"><strong>Mint Accent</strong><span>#35A391</span></div>
+    </div>
+    <div class="swatch">
+      <div class="swatch-bar" style="background:#101C36;"></div>
+      <div class="swatch-info"><strong>Deep Navy</strong><span>#101C36</span></div>
+    </div>
+    <div class="swatch">
+      <div class="swatch-bar" style="background:#F7FAFD;"></div>
+      <div class="swatch-info"><strong>Soft Sky BG</strong><span>#F7FAFD</span></div>
+    </div>
+  </div>
+  <p>
+    <strong>Typography:</strong> Poppins (Regular, Medium, SemiBold, Bold, ExtraBold) &nbsp;|&nbsp;
+    <strong>Official Tagline:</strong> <em>"A Passion of Healing"</em> &nbsp;|&nbsp;
+    <strong>Tone of Voice:</strong> Warm, empathetic, reassuring to parents, clinically credible,
+    dignified, and never overly technical or intimidating.
+  </p>
+
+  <!-- ======================== SECTION 2: CONTACT & LEGAL INFO ======================== -->
+  <div class="page-break"></div>
+  <h2><span class="sec-num">2</span> Priority Checklist: Organization, Contact &amp; Legal Facts</h2>
+  <p>
+    Please gather these verified details directly from Healers Institution management first. They
+    replace the yellow placeholders across both the Landing Page and the Privacy Policy.
+  </p>
+
+  <table>
+    <thead>
+      <tr>
+        <th style="width:5%;">✓</th>
+        <th style="width:24%;">Item Needed</th>
+        <th style="width:13%;">Priority</th>
+        <th style="width:36%;">Exact Information to Gather</th>
+        <th style="width:22%;">Used On</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td class="checkbox-cell">☐</td>
+        <td><strong>Registered Legal Name</strong></td>
+        <td><span class="badge badge-req">Required</span></td>
+        <td>Confirm exact legal business/trust name (e.g., "Healers Institution" vs. Pvt. Ltd. / Trust).</td>
+        <td>Footer, Privacy Policy §1</td>
+      </tr>
+      <tr>
+        <td class="checkbox-cell">☐</td>
+        <td><strong>Campus Address &amp; Map</strong></td>
+        <td><span class="badge badge-ok">Verify</span></td>
+        <td>Confirm <em>"12-K, Gulberg III, Lahore, Pakistan"</em> (found in invoice code) + Google Maps pin link &amp; any additional branches.</td>
+        <td>Hero, Contact, Footer, Policy</td>
+      </tr>
+      <tr>
+        <td class="checkbox-cell">☐</td>
+        <td><strong>Official Phone &amp; WhatsApp</strong></td>
+        <td><span class="badge badge-req">Required</span></td>
+        <td>Front-desk landline/mobile number and official WhatsApp intake number.</td>
+        <td>Contact Card, Privacy Policy §12</td>
+      </tr>
+      <tr>
+        <td class="checkbox-cell">☐</td>
+        <td><strong>Official General Email</strong></td>
+        <td><span class="badge badge-req">Required</span></td>
+        <td>Primary admissions/support email (e.g., <code>info@healersinstitution.com</code>) + official website domain.</td>
+        <td>Contact Card, Inquiry Form</td>
+      </tr>
+      <tr>
+        <td class="checkbox-cell">☐</td>
+        <td><strong>Privacy / DPO Email &amp; Name</strong></td>
+        <td><span class="badge badge-req">Required</span></td>
+        <td>Dedicated email for privacy &amp; deletion requests (e.g., <code>privacy@...</code>) + name/title of Principal or Data Protection Officer.</td>
+        <td>Privacy Policy §8, §12 (App Store Req.)</td>
+      </tr>
+      <tr>
+        <td class="checkbox-cell">☐</td>
+        <td><strong>Clinic Days &amp; Hours</strong></td>
+        <td><span class="badge badge-ok">Verify</span></td>
+        <td>Codebase defaults to Mon–Fri, 9:00 AM – 5:00 PM PKT. Confirm if Saturday hours or evening therapy slots exist.</td>
+        <td>FAQ, Contact, Footer</td>
+      </tr>
+      <tr>
+        <td class="checkbox-cell">☐</td>
+        <td><strong>App Store &amp; Play Store URLs</strong></td>
+        <td><span class="badge badge-req">Required</span></td>
+        <td>Live Google Play link &amp; Apple App Store link once published (or confirm "Coming Soon" badge).</td>
+        <td>App Download Banner</td>
+      </tr>
+      <tr>
+        <td class="checkbox-cell">☐</td>
+        <td><strong>Social Media Profiles</strong></td>
+        <td><span class="badge badge-rec">Recommended</span></td>
+        <td>Verified URLs for Instagram, Facebook, LinkedIn, YouTube, and TikTok (if active).</td>
+        <td>Footer &amp; Contact Section</td>
+      </tr>
+      <tr>
+        <td class="checkbox-cell">☐</td>
+        <td><strong>Registrations &amp; Credentials</strong></td>
+        <td><span class="badge badge-rec">Recommended</span></td>
+        <td>Any healthcare commission, special education registration, or therapist certification bodies (e.g., RBT/BCBA, SLP) to build parent trust.</td>
+        <td>About Us &amp; Trust Strip</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <!-- ======================== SECTION 3: LANDING PAGE COPY WORKSHEET ======================== -->
+  <div class="page-break"></div>
+  <h2><span class="sec-num">3</span> Landing Page Copy &amp; Content Gathering Worksheet</h2>
+  <p>
+    Collect factual, parent-friendly content for each website section below. Short, warm paragraphs
+    (50–80 words per block) work best for mobile and desktop readability.
+  </p>
+
+  <table>
+    <thead>
+      <tr>
+        <th style="width:5%;">✓</th>
+        <th style="width:22%;">Website Section</th>
+        <th style="width:48%;">Questions to Ask Healers Management / Clinical Leads</th>
+        <th style="width:25%;">Format / Target Length</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td class="checkbox-cell">☐</td>
+        <td><strong>Hero Impact Stats</strong></td>
+        <td>What are our real verified numbers? (1) Total children/families supported to date, (2) Number of certified therapists/staff, (3) Years serving Lahore.</td>
+        <td>3 verified numbers (e.g., 500+ Families, 25+ Specialists, 8+ Years)</td>
+      </tr>
+      <tr>
+        <td class="checkbox-cell">☐</td>
+        <td><strong>About Us &amp; Founder Story</strong></td>
+        <td>When and why was Healers Institution founded? Who leads the clinical team? What makes Healers different from other centers in Lahore?</td>
+        <td>120–180 words + Founder/Principal quote &amp; name</td>
+      </tr>
+      <tr>
+        <td class="checkbox-cell">☐</td>
+        <td><strong>5 Therapy Departments</strong><br /><span style="color:#64748B;">(Speech, ABA, OT, Physio, Inclusive Ed)</span></td>
+        <td>For <em>each</em> of the 5 departments, gather: (a) Target child age range (e.g., 2–14 yrs), (b) Conditions supported (e.g., Autism, ADHD, Speech Delay, Cerebral Palsy, Sensory Processing), (c) Typical session length (30/45/60 min), (d) Department Lead credentials.</td>
+        <td>60–80 words + 3–4 bullet highlights per department</td>
+      </tr>
+      <tr>
+        <td class="checkbox-cell">☐</td>
+        <td><strong>Enrollment &amp; Assessment Flow</strong></td>
+        <td>What happens on Day 1? Is there an initial assessment fee? What documents must parents bring (code shows Admission Form, Birth Certificate, SLC, Father CNIC)?</td>
+        <td>4 short step descriptions (25–35 words each)</td>
+      </tr>
+      <tr>
+        <td class="checkbox-cell">☐</td>
+        <td><strong>Parent Testimonials</strong></td>
+        <td>Collect 3–5 genuine parent reviews across different departments. Note how the parent prefers to be credited (Full name, First name + Initial, or "Mother of 6-yr-old ABA Student").</td>
+        <td>3–5 quotes (40–65 words each) + signed consent</td>
+      </tr>
+      <tr>
+        <td class="checkbox-cell">☐</td>
+        <td><strong>Frequently Asked Questions</strong></td>
+        <td>Collect top 6–8 real parent questions: age limits, parent observation policy, fee structure/discounts, makeup/postponed session rules, school coordination, and app onboarding.</td>
+        <td>6–8 Q&amp;A pairs (40–70 words per answer)</td>
+      </tr>
+      <tr>
+        <td class="checkbox-cell">☐</td>
+        <td><strong>Leadership / Clinical Team Bios</strong></td>
+        <td>If management wants a "Meet Our Specialists" section later, gather names, titles, degrees, specialties, and 2-sentence bios of 4–6 senior therapists/directors.</td>
+        <td>Name, Title, Credentials, 30-word bio + headshot</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <!-- ======================== SECTION 4: PHOTOGRAPHY & MEDIA SPECS ======================== -->
+  <div class="page-break"></div>
+  <h2><span class="sec-num">4</span> Photography, Video &amp; Visual Asset Shot List</h2>
+  <p>
+    The landing page currently uses warm illustrations from the mobile app so it looks polished right
+    away. Replacing or supplementing them with real, sunlit, high-resolution photography of Healers
+    Institution's campus and clinical spaces will dramatically increase parent trust.
+  </p>
+
+  <div class="callout amber">
+    <strong>Mandatory Child &amp; Parent Media Consent Rule (Critical!)</strong>
+    NEVER photograph or film any child without a <strong>signed written Parent/Guardian Photo &amp;
+    Video Release Form</strong> specifically authorizing public website/social media use. Whenever
+    possible, capture over-the-shoulder angles, hands playing with therapy blocks/sensory tools,
+    therapists working together, or sunlit therapy rooms to protect student privacy.
+  </div>
+
+  <table>
+    <thead>
+      <tr>
+        <th style="width:5%;">✓</th>
+        <th style="width:22%;">Visual Asset</th>
+        <th style="width:35%;">What to Capture / Source</th>
+        <th style="width:22%;">Recommended Size</th>
+        <th style="width:16%;">Format</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td class="checkbox-cell">☐</td>
+        <td><strong>Hero Photograph</strong></td>
+        <td>Warm, bright horizontal photo of therapist guiding a child (with consent) or engaging therapy room setup.</td>
+        <td>1600 × 1200 px (4:3)</td>
+        <td>JPG / WebP (&lt;400 KB)</td>
+      </tr>
+      <tr>
+        <td class="checkbox-cell">☐</td>
+        <td><strong>Campus &amp; Therapy Rooms</strong></td>
+        <td>4–5 clean, well-lit photos: reception area, sensory gym (OT), speech room, physiotherapy mat area, inclusive classroom.</td>
+        <td>1400 × 933 px (3:2)</td>
+        <td>JPG / WebP</td>
+      </tr>
+      <tr>
+        <td class="checkbox-cell">☐</td>
+        <td><strong>High-Res Vector Logo</strong></td>
+        <td>Original vector logo files (light &amp; dark versions) for crisp retina web display, favicon, and social previews.</td>
+        <td>Scalable + 1200×630 OG card</td>
+        <td>SVG + Transparent PNG</td>
+      </tr>
+      <tr>
+        <td class="checkbox-cell">☐</td>
+        <td><strong>App UI Screenshots</strong></td>
+        <td>5–6 clean phone screenshots (using <strong>dummy/sample data only — NO real child names, CNICs, or invoices!</strong>) showing Dashboard, Feedback, Videos, Reports, and Invoice PDF.</td>
+        <td>1290 × 2796 px (9:19.5)</td>
+        <td>PNG</td>
+      </tr>
+      <tr>
+        <td class="checkbox-cell">☐</td>
+        <td><strong>Team Headshots</strong></td>
+        <td>Friendly, consistent portrait photos of Principal, Clinical Director, and Department Heads on neutral/clinic background.</td>
+        <td>800 × 800 px (1:1)</td>
+        <td>JPG / WebP</td>
+      </tr>
+      <tr>
+        <td class="checkbox-cell">☐</td>
+        <td><strong>Short Intro Video (Optional)</strong></td>
+        <td>45–90 sec campus tour + Principal welcome explaining Healers' holistic mission and the parent app.</td>
+        <td>1920 × 1080 px (16:9)</td>
+        <td>MP4 (H.264) / YouTube</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <!-- ======================== SECTION 5: PRIVACY POLICY & APP STORE SIGN-OFF ======================== -->
+  <div class="page-break"></div>
+  <h2><span class="sec-num">5</span> Privacy Policy &amp; App Store Compliance Confirmations</h2>
+  <p>
+    Because the Healers App handles <strong>children's sensitive health/diagnosis data, national IDs
+    (CNIC), birth certificates, and therapy videos</strong>, both Google Play (Data Safety &amp;
+    Families Policy) and Apple App Store require complete transparency. Our draft Privacy Policy
+    already reflects every actual technical behavior found in the codebase:
+  </p>
+
+  <div class="grid-2">
+    <div class="card">
+      <h4>Already Documented From Codebase</h4>
+      <ul>
+        <li>User, child diagnosis, Father CNIC &amp; 5 enrollment document types</li>
+        <li>MongoDB, Cloudinary (docs/videos), Firebase FCM, Expo Push &amp; SMTP Email</li>
+        <li>Camera, Microphone, Photo Library, Push &amp; Local Biometric permissions</li>
+        <li>Parent/Admin-managed accounts (no public child self-registration or ads)</li>
+      </ul>
+    </div>
+    <div class="card">
+      <h4>6 Management Decisions Needed Before Launch</h4>
+      <ul>
+        <li><strong>Official Effective Date</strong> for the Privacy Policy</li>
+        <li><strong>Verified Privacy / DPO Email</strong> &amp; Officer Name</li>
+        <li><strong>Deletion Request SLA</strong> (recommended: 30 days)</li>
+        <li><strong>Clinical &amp; Financial Retention Period</strong> (e.g., 5–7 years)</li>
+        <li>Confirm whether a separate <strong>Terms of Service</strong> page is needed</li>
+        <li>Confirm if any website analytics (Google Analytics/Meta Pixel) will be added</li>
+      </ul>
+    </div>
+  </div>
+
+  <!-- ======================== SECTION 6: DELIVERY & HANDOFF GUIDE ======================== -->
+  <h2><span class="sec-num">6</span> How to Organize &amp; Deliver Gathered Materials</h2>
+  <p>
+    Please upload all collected text, spreadsheets, consent forms, and media into a single shared
+    Google Drive / OneDrive folder using the clean structure below so our development team can plug
+    everything directly into the website and app store listings without delays:
+  </p>
+
+  <div class="folder-box"><span class="hl">Healers-Website-Content-Package/</span>
+├── <span class="hl">01_Clinic_Info_and_Legal.docx</span>        (Completed tables from Section 2 &amp; Section 5)
+├── <span class="hl">02_Landing_Page_Copy.docx</span>            (Stats, About Us, 5 Departments, Testimonials, FAQs)
+├── <span class="hl">03_Photos_and_Logos/</span>
+│   ├── logo-vector.svg                  (Original brand files)
+│   ├── hero-main.jpg                    (Primary hero image)
+│   ├── campus/                          (Therapy room photos)
+│   └── team/                            (Staff headshots named firstname-lastname.jpg)
+├── <span class="hl">04_App_Screenshots/</span>                  (Sample-data-only phone screenshots)
+└── <span class="hl">05_Signed_Media_Consents/</span>            (Written parent/staff photo &amp; testimonial releases)</div>
+
+  <div class="signoff-grid">
+    <div class="signoff-box">
+      <small>Content Creator / Coordinator</small>
+      <div class="signoff-line">Name &amp; Target Delivery Date</div>
+    </div>
+    <div class="signoff-box">
+      <small>Clinical / Management Review</small>
+      <div class="signoff-line">Approved By (Healers Institution)</div>
+    </div>
+    <div class="signoff-box">
+      <small>Web &amp; App Engineering Handoff</small>
+      <div class="signoff-line">Received &amp; Published Date</div>
+    </div>
+  </div>
+
+  <div class="doc-footer">
+    <span>Healers Institution • 12-K, Gulberg III, Lahore, Pakistan</span>
+    <span>Prepared from Healers Full Codebase Audit • Confidential Internal Brief</span>
+  </div>
+
+</body>
+</html>

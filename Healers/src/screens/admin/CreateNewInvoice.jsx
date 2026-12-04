@@ -110,7 +110,13 @@ const parseDate = (dateString) => {
   return new Date(year, month - 1, day);
 };
 
-export default function CreateNewInvoiceScreen({ navigation }) {
+export default function CreateNewInvoiceScreen({ navigation, route }) {
+  const fromSchedule = Boolean(route?.params?.fromSchedule);
+  const scheduleChild = route?.params?.scheduleChild || null;
+  const scheduleBillingMonth = route?.params?.billingMonth || null;
+  const existingDraft = route?.params?.existingDraft || null;
+  const regenerateFromInvoice = route?.params?.regenerateFromInvoice || null;
+
   const [childSearch, setChildSearch] = useState("");
   const [children, setChildren] = useState([]);
   const [selectedChild, setSelectedChild] = useState(null);
@@ -220,6 +226,7 @@ export default function CreateNewInvoiceScreen({ navigation }) {
   );
 
   useEffect(() => {
+    if (fromSchedule) return undefined;
     loadChildren({ search: "", page: 1 });
 
     return () => {
@@ -234,7 +241,7 @@ export default function CreateNewInvoiceScreen({ navigation }) {
   }, [loadChildren]);
 
   useEffect(() => {
-    if (selectedChild) {
+    if (selectedChild || fromSchedule) {
       return undefined;
     }
 
@@ -257,6 +264,80 @@ export default function CreateNewInvoiceScreen({ navigation }) {
       }
     };
   }, [childSearch, selectedChild, loadChildren]);
+  useEffect(() => {
+    if (!fromSchedule || !scheduleChild) return;
+
+    setSelectedChild(scheduleChild);
+
+    if (existingDraft?.payload) {
+      setInvoiceDate(existingDraft.payload.invoiceDate || getTodayDate());
+      setDueDate(existingDraft.payload.dueDate || getDefaultDueDate());
+      const first = existingDraft.payload.items?.[0];
+      if (first) {
+        setItems([
+          {
+            id: "1",
+            packageId: scheduleChild.package?._id || null,
+            packagePrice: Number(first.rate) || 0,
+            package: first.serviceName || scheduleChild.package?.name || "",
+            packageType: "per-month",
+            discount: String(Number(first.discount) || 0),
+            childID: scheduleChild._id,
+          },
+        ]);
+      }
+      return;
+    }
+
+    if (scheduleChild.package) {
+      const pkgPrice = Number(scheduleChild.package.price) || 0;
+      const discountAmt =
+        scheduleChild.discountedPrice !== null && scheduleChild.discountedPrice !== undefined
+          ? Math.min(Math.max(Number(scheduleChild.discountedPrice) || 0, 0), pkgPrice)
+          : 0;
+
+      setItems([
+        {
+          id: Date.now().toString(),
+          packageId: scheduleChild.package._id || null,
+          packagePrice: pkgPrice,
+          package: scheduleChild.package.name || "",
+          packageType: "per-month",
+          discount: String(discountAmt),
+          childID: scheduleChild._id,
+        },
+      ]);
+    }
+  }, [fromSchedule, scheduleChild, existingDraft]);
+    useEffect(() => {
+    if (!regenerateFromInvoice?.childId) return;
+    let alive = true;
+
+    (async () => {
+      try {
+        setChildrenLoading(true);
+        const res = await getInvoiceChildrenApi({
+          search: regenerateFromInvoice.childName || "",
+          page: 1,
+          limit: 20,
+        });
+        if (!alive || !res?.success) return;
+
+        const match = (res.data || []).find(
+          (c) => String(c._id || c.id) === String(regenerateFromInvoice.childId)
+        );
+        if (match) {
+          handleSelectChild(match);
+        }
+      } catch (err) {
+        console.log("regenerate prefill error:", err?.message);
+      } finally {
+        if (alive) setChildrenLoading(false);
+      }
+    })();
+
+    return () => { alive = false; };
+  }, [regenerateFromInvoice]);
 
   const handleLoadMoreChildren = () => {
     if (childrenLoading || childrenLoadingMore || !childHasMore) {
@@ -285,16 +366,10 @@ export default function CreateNewInvoiceScreen({ navigation }) {
     setChildrenLoadingMore(false);
     if (child?.package) {
       const packagePrice = Number(child.package.price) || 0;
-
-      const hasDiscountedPrice = child.discountedPrice !== null
-        && child.discountedPrice !== undefined;
-      const discountedPrice = hasDiscountedPrice
-        ? Number(child.discountedPrice)
-        : 0;
-      const discount = Math.max(
-        discountedPrice,
-        0,
-      );
+      const discount =
+        child.discountedPrice !== null && child.discountedPrice !== undefined
+          ? Math.min(Math.max(Number(child.discountedPrice) || 0, 0), packagePrice)
+          : 0;
 
       setItems([
         {
@@ -420,6 +495,11 @@ export default function CreateNewInvoiceScreen({ navigation }) {
       childId,
       invoiceDate,
       dueDate,
+      billingMonth:
+        scheduleBillingMonth ||
+        regenerateFromInvoice?.billingMonth ||
+        invoiceDate.slice(0, 7),
+      
 
       items: items.map((item) => {
         const rate = Number(item.packagePrice) || 0;
@@ -469,6 +549,36 @@ export default function CreateNewInvoiceScreen({ navigation }) {
       setSubmitting(true);
 
       const payload = buildInvoicePayload(status);
+      if (fromSchedule) {
+        const firstItem = payload.items[0];
+        const preview = {
+          invoiceNumber: "PREVIEW",
+          childId: scheduleChild,
+          invoiceDate: payload.invoiceDate,
+          dueDate: payload.dueDate,
+          billingMonth: scheduleBillingMonth,
+          status: "Draft",
+          items: payload.items,
+          subTotal: Number(firstItem?.rate || 0),
+          discountAmount: Number(firstItem?.discount || 0),
+          taxPercentage: 0,
+          taxAmount: 0,
+          totalAmount: Number(totalAmount.toFixed(2)),
+          paidAmount: 0,
+          balanceDue: Number(totalAmount.toFixed(2)),
+          notes: payload.notes,
+        };
+        navigation.popTo(
+          "ChildCustomAppointment",
+          {
+            preparedMonthlyInvoice: { payload, preview },
+          },
+          {
+            merge: true,
+          }
+        );
+        return;
+      }
 
       const response = await createInvoiceApi(payload);
 
@@ -832,17 +942,18 @@ export default function CreateNewInvoiceScreen({ navigation }) {
                       size={fontSize(20)}
                       color="#059669"
                     />
-
-                    <TouchableOpacity
-                      style={styles.changeChildBtn}
-                      onPress={handleChangeChild}
-                    >
-                      <Feather
-                        name="edit-2"
-                        size={fontSize(14)}
-                        color={colors.primary}
-                      />
-                    </TouchableOpacity>
+                    {!fromSchedule && (
+                      <TouchableOpacity
+                        style={styles.changeChildBtn}
+                        onPress={handleChangeChild}
+                      >
+                        <Feather
+                          name="edit-2"
+                          size={fontSize(14)}
+                          color={colors.primary}
+                        />
+                      </TouchableOpacity>
+                    )}
                   </View>
                 </View>
               )}
@@ -1024,19 +1135,17 @@ export default function CreateNewInvoiceScreen({ navigation }) {
                         </Text>
                       </View>
 
-                      {selectedChild.discountedPrice !== null
-                        && selectedChild.discountedPrice !== undefined
-                        && (
-                          <View style={styles.priceInfoRow}>
-                            <Text style={styles.discountPriceLabel}>
-                              Child Discount
-                            </Text>
+                      {Number(item.discount || 0) > 0 && (
+                        <View style={styles.priceInfoRow}>
+                          <Text style={styles.discountPriceLabel}>
+                            Child Discount
+                          </Text>
 
-                            <Text style={styles.discountPriceValue}>
-                              - PKR {formatMoney(selectedChild.discountedPrice)}
-                            </Text>
-                          </View>
-                        )}
+                          <Text style={styles.discountPriceValue}>
+                            - PKR {formatMoney(item.discount)}
+                          </Text>
+                        </View>
+                      )}
                     </View>
                   )}
 
@@ -1055,29 +1164,30 @@ export default function CreateNewInvoiceScreen({ navigation }) {
               );
             })}
           </View>
-
-          <TouchableOpacity
-            style={[
-              styles.draftBtn,
-              submitting && styles.disabledButton,
-            ]}
-            activeOpacity={0.8}
-            disabled={submitting}
-            onPress={() => handleSubmitInvoice("Draft")}
-          >
-            {submitting
-              ? (
-                <ActivityIndicator
-                  size="small"
-                  color="#00497B"
-                />
-              )
-              : (
-                <Text style={styles.draftBtnText}>
-                  Save as Draft
-                </Text>
-              )}
-          </TouchableOpacity>
+          {!fromSchedule && (
+            <TouchableOpacity
+              style={[
+                styles.draftBtn,
+                submitting && styles.disabledButton,
+              ]}
+              activeOpacity={0.8}
+              disabled={submitting}
+              onPress={() => handleSubmitInvoice("Draft")}
+            >
+              {submitting
+                ? (
+                  <ActivityIndicator
+                    size="small"
+                    color="#00497B"
+                  />
+                )
+                : (
+                  <Text style={styles.draftBtnText}>
+                    Save as Draft
+                  </Text>
+                )}
+            </TouchableOpacity>
+          )}
 
           <TouchableOpacity
             style={[
@@ -1106,7 +1216,7 @@ export default function CreateNewInvoiceScreen({ navigation }) {
                   <Text
                     style={styles.generateBtnText}
                   >
-                    Generate Invoice
+                    {fromSchedule ? "Prepare & Return to Schedule" : "Generate Invoice"}
                   </Text>
                 </>
               )}

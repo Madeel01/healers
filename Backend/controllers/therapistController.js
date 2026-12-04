@@ -8,6 +8,7 @@ const LeaveRequest = require("../models/LeaveRequest");
 const WeeklyVideo = require("../models/Video");
 const cloudinary = require("../config/cloudinary");
 const QuarterlyReport = require("../models/QuarterlyReport");
+const { handlePerSessionAttendanceInvoice, hasPaidSessionInvoice } = require("../utils/sessionInvoiceService");
 const { sendNotifications } = require("../utils/notificationService");
 const escapeRegex = (s = "") => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
@@ -2328,7 +2329,12 @@ exports.updateAttendanceStatus = async (req, res) => {
     const dbStatus = status === "Present"
       ? "Complete"
       : status;
-
+    if (dbStatus !== "Complete" && await hasPaidSessionInvoice({ appointmentId, childId })) {
+      return res.status(409).json({
+        success: false,
+        message: "Cannot change attendance because payment has already been recorded for this session's invoice.",
+      });
+    }
     if (
       ![
         "Complete",
@@ -2372,10 +2378,19 @@ exports.updateAttendanceStatus = async (req, res) => {
       });
     }
 
+    const invoiceResult = await handlePerSessionAttendanceInvoice({
+      scheduleDoc: updatedDoc,
+      appointmentId,
+      childId,
+      attendanceStatus: dbStatus,
+      actorId: therapistId,
+    });
+
     return res.status(200).json({
       success: true,
       message: "Attendance status updated",
       data: updatedDoc,
+      invoice: invoiceResult?.invoice || null,
     });
   } catch (error) {
     console.error(

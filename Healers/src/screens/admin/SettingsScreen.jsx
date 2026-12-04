@@ -36,7 +36,7 @@ import {
 } from '../../utils/responsive';
 
 const DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
-
+const DURATIONS = ["30", "45", "60", "90", "120"];
 const DEFAULT_FORM = {
   clinicName: "",
   address: "",
@@ -46,6 +46,7 @@ const DEFAULT_FORM = {
   clinicStartTime: "09:00",
   clinicEndTime: "17:00",
   workingDays: ["Mon", "Tue", "Wed", "Thu", "Fri"],
+  sessionFees: { "30": "0","45":"0", "60": "0", "90": "0", "120": "0" },
 };
 
 const toMinutes = (time) => {
@@ -184,6 +185,10 @@ export default function SettingsScreen({ navigation }) {
             workingDays: data.workingDays?.length
               ? data.workingDays
               : DEFAULT_FORM.workingDays,
+            sessionFees: DURATIONS.reduce(
+              (acc, d) => ({ ...acc, [d]: String(data.sessionFees?.[d] ?? 0) }),
+              {},
+            ),
           });
         }
       } catch (error) {
@@ -216,6 +221,14 @@ export default function SettingsScreen({ navigation }) {
       workingDays: prev.workingDays.includes(day)
         ? prev.workingDays.filter((d) => d !== day)
         : [...prev.workingDays, day],
+    }));
+  };
+
+  const setFee = (duration, value) => {
+    const clean = value.replace(/[^0-9]/g, "");
+    setForm((prev) => ({
+      ...prev,
+      sessionFees: { ...prev.sessionFees, [duration]: clean },
     }));
   };
 
@@ -268,6 +281,13 @@ export default function SettingsScreen({ navigation }) {
       return;
     }
 
+    for (const d of DURATIONS) {
+      if (form.sessionFees[d] === "") {
+        Alert.alert("Validation Error", `Enter a fee for ${d} minutes.`);
+        return;
+      }
+    }
+
     setSaving(true);
 
     try {
@@ -280,6 +300,10 @@ export default function SettingsScreen({ navigation }) {
         clinicStartTime: form.clinicStartTime,
         clinicEndTime: form.clinicEndTime,
         workingDays: form.workingDays,
+        sessionFees: DURATIONS.reduce(
+          (acc, d) => ({ ...acc, [d]: Number(form.sessionFees[d]) }),
+          {},
+        ),
       };
 
       const res = await saveSettings(payload);
@@ -452,6 +476,36 @@ export default function SettingsScreen({ navigation }) {
                   })}
                 </View>
               </View>
+              <View style={styles.card}>
+                <Text style={styles.sectionTitle}>Default Session Fees</Text>
+                <Text style={styles.cardHint}>
+                  Default price for each session length.
+                </Text>
+
+                <View style={styles.feeGrid}>
+                  {DURATIONS.map((d) => (
+                    <View key={d} style={styles.feeTile}>
+                      <View style={styles.feeTileHeader}>
+                        <Feather name="clock" size={14} color={colors.primary} />
+                        <Text style={styles.feeDuration}>{d} min</Text>
+                      </View>
+
+                      <View style={styles.feeInputRow}>
+                        <Text style={styles.feeCurrency}>Rs</Text>
+                        <TextInput
+                          style={styles.feeInput}
+                          value={form.sessionFees[d]}
+                          onChangeText={(text) => setFee(d, text)}
+                          placeholder="0"
+                          placeholderTextColor="#94A3B8"
+                          keyboardType="number-pad"
+                          maxLength={7}
+                        />
+                      </View>
+                    </View>
+                  ))}
+                </View>
+              </View>
             </ScrollView>
 
             <TouchableOpacity
@@ -495,8 +549,8 @@ const styles = StyleSheet.create({
   },
 
   content: {
-    paddingHorizontal: 16,
-    paddingBottom: hp(154),
+    paddingHorizontal: wp(16),
+    paddingBottom: hp(10),
   },
 
   pageTitle: {
@@ -658,5 +712,67 @@ const styles = StyleSheet.create({
     fontFamily: fonts.semiBold,
     color: "#FFFFFF",
     lineHeight:20
+  },
+  cardHint: {
+    fontSize: fontSize(13),
+    fontFamily: fonts.regular,
+    color: "#64748B",
+    marginTop: 2,
+  },
+
+  feeGrid: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    justifyContent: "space-between",
+    rowGap: 12,
+    marginTop: 14,
+  },
+
+  feeTile: {
+    width: "48%",
+    backgroundColor: "#F8FAFC",
+    borderWidth: 1,
+    borderColor: "#E2E8F0",
+    borderRadius: wp(14),
+    padding: 12,
+  },
+
+  feeTileHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+  },
+
+  feeDuration: {
+    fontSize: fontSize(13),
+    fontFamily: fonts.semiBold,
+    color: "#475569",
+  },
+
+  feeInputRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    height: hp(44),
+    marginTop: 10,
+    paddingHorizontal: 10,
+    backgroundColor: "#FFFFFF",
+    borderWidth: 1,
+    borderColor: "#CBD5E1",
+    borderRadius: wp(10),
+  },
+
+  feeCurrency: {
+    fontSize: fontSize(13),
+    fontFamily: fonts.semiBold,
+    color: colors.primary,
+    marginRight: 6,
+  },
+
+  feeInput: {
+    flex: 1,
+    padding: 0,
+    fontSize: fontSize(15),
+    fontFamily: fonts.semiBold,
+    color: "#0F172A",
   },
 });

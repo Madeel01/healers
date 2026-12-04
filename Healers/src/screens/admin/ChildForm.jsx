@@ -49,6 +49,7 @@ import {
   hp,
   wp,
 } from '../../utils/responsive';
+import PackagePickerModal from './components/PackagePickerModal';
 
 const PKG_LIMIT = 5;
 const MAX_FILE_BYTES = 5 * 1024 * 1024;
@@ -191,277 +192,277 @@ function DocumentSlot({ label, hint, value, onPick, onRemove }) {
   );
 }
 
-function PackagePickerModal({ visible, selectedId, onClose, onSelect }) {
-  const [search, setSearch] = useState("");
-  const [results, setResults] = useState([]);
-  const [page, setPage] = useState(1);
-  const [hasMore, setHasMore] = useState(true);
-  const [loading, setLoading] = useState(false);
-  const [loadingMore, setLoadingMore] = useState(false);
-  const requestIdRef = useRef(0);
-  const loadingMoreRef = useRef(false);
+// function PackagePickerModal({ visible, selectedId, onClose, onSelect }) {
+//   const [search, setSearch] = useState("");
+//   const [results, setResults] = useState([]);
+//   const [page, setPage] = useState(1);
+//   const [hasMore, setHasMore] = useState(true);
+//   const [loading, setLoading] = useState(false);
+//   const [loadingMore, setLoadingMore] = useState(false);
+//   const requestIdRef = useRef(0);
+//   const loadingMoreRef = useRef(false);
 
-  // create-new-package state
-  const [mode, setMode] = useState("list"); // "list" | "create"
-  const [newName, setNewName] = useState("");
-  const [newRate, setNewRate] = useState("");
-  const [creating, setCreating] = useState(false);
+//   // create-new-package state
+//   const [mode, setMode] = useState("list"); // "list" | "create"
+//   const [newName, setNewName] = useState("");
+//   const [newRate, setNewRate] = useState("");
+//   const [creating, setCreating] = useState(false);
 
-  const fetchResults = async (pageNum, term) => {
-    const requestId = ++requestIdRef.current;
-    const isFirst = pageNum === 1;
+//   const fetchResults = async (pageNum, term) => {
+//     const requestId = ++requestIdRef.current;
+//     const isFirst = pageNum === 1;
 
-    if (isFirst) {
-      loadingMoreRef.current = false;
-      setLoadingMore(false);
-      setLoading(true);
-    } else {
-      loadingMoreRef.current = true;
-      setLoadingMore(true);
-    }
+//     if (isFirst) {
+//       loadingMoreRef.current = false;
+//       setLoadingMore(false);
+//       setLoading(true);
+//     } else {
+//       loadingMoreRef.current = true;
+//       setLoadingMore(true);
+//     }
 
-    try {
-      const res = await getAllPackages(pageNum, PKG_LIMIT, term.trim());
-      if (requestId !== requestIdRef.current) return;
+//     try {
+//       const res = await getAllPackages(pageNum, PKG_LIMIT, term.trim(),'per-month');
+//       if (requestId !== requestIdRef.current) return;
 
-      if (res?.success) {
-        const list = res.data || [];
-        setResults((prev) =>
-          isFirst
-            ? list
-            : [...prev, ...list.filter((i) => !prev.some((p) => p._id === i._id))],
-        );
-        setPage(pageNum);
-        setHasMore(Boolean(res.hasMore));
-      }
-    } catch (error) {
-      if (requestId === requestIdRef.current) {
-        console.log("Failed to fetch packages:", error);
-      }
-    } finally {
-      if (requestId === requestIdRef.current) {
-        setLoading(false);
-        setLoadingMore(false);
-        loadingMoreRef.current = false;
-      }
-    }
-  };
+//       if (res?.success) {
+//         const list = res.data || [];
+//         setResults((prev) =>
+//           isFirst
+//             ? list
+//             : [...prev, ...list.filter((i) => !prev.some((p) => p._id === i._id))],
+//         );
+//         setPage(pageNum);
+//         setHasMore(Boolean(res.hasMore));
+//       }
+//     } catch (error) {
+//       if (requestId === requestIdRef.current) {
+//         console.log("Failed to fetch packages:", error);
+//       }
+//     } finally {
+//       if (requestId === requestIdRef.current) {
+//         setLoading(false);
+//         setLoadingMore(false);
+//         loadingMoreRef.current = false;
+//       }
+//     }
+//   };
 
-  useEffect(() => {
-    if (visible) {
-      setSearch("");
-      setResults([]);
-      setHasMore(true);
-      setMode("list");
-      setNewName("");
-      setNewRate("");
-    }
-  }, [visible]);
+//   useEffect(() => {
+//     if (visible) {
+//       setSearch("");
+//       setResults([]);
+//       setHasMore(true);
+//       setMode("list");
+//       setNewName("");
+//       setNewRate("");
+//     }
+//   }, [visible]);
 
-  useEffect(() => {
-    if (!visible || mode !== "list") return;
-    const t = setTimeout(() => fetchResults(1, search), 300);
-    return () => clearTimeout(t);
-  }, [search, visible, mode]);
+//   useEffect(() => {
+//     if (!visible || mode !== "list") return;
+//     const t = setTimeout(() => fetchResults(1, search), 300);
+//     return () => clearTimeout(t);
+//   }, [search, visible, mode]);
 
-  const onEndReached = () => {
-    if (loading || loadingMoreRef.current || !hasMore) return;
-    fetchResults(page + 1, search);
-  };
+//   const onEndReached = () => {
+//     if (loading || loadingMoreRef.current || !hasMore) return;
+//     fetchResults(page + 1, search);
+//   };
 
-  const handleCreate = async () => {
-    if (creating) return;
+//   const handleCreate = async () => {
+//     if (creating) return;
 
-    const price = Number(newRate);
-    if (!newName.trim()) {
-      Alert.alert("Validation", "Package name is required.");
-      return;
-    }
-    if (!newRate.trim() || !Number.isFinite(price) || price <= 0) {
-      Alert.alert("Validation", "Please enter a valid monthly rate.");
-      return;
-    }
+//     const price = Number(newRate);
+//     if (!newName.trim()) {
+//       Alert.alert("Validation", "Package name is required.");
+//       return;
+//     }
+//     if (!newRate.trim() || !Number.isFinite(price) || price <= 0) {
+//       Alert.alert("Validation", "Please enter a valid monthly rate.");
+//       return;
+//     }
 
-    try {
-      setCreating(true);
-      const res = await createPackage({
-        name: newName.trim(),
-        type: "per-month",
-        price,
-      });
+//     try {
+//       setCreating(true);
+//       const res = await createPackage({
+//         name: newName.trim(),
+//         type: "per-month",
+//         price,
+//       });
 
-      if (!res?.success) {
-        Alert.alert("Error", res?.message || "Failed to create package.");
-        return;
-      }
+//       if (!res?.success) {
+//         Alert.alert("Error", res?.message || "Failed to create package.");
+//         return;
+//       }
 
-      const created = res.data;
-      const createdId = created?._id || created?.id;
+//       const created = res.data;
+//       const createdId = created?._id || created?.id;
 
-      if (createdId) {
-        // auto-select the new package and close the picker
-        onSelect({
-          _id: createdId,
-          name: created?.name ?? newName.trim(),
-          price: created?.price ?? price,
-        });
-      } else {
-        // backend didn't return the doc: go back to the list and reload it
-        setMode("list");
-        setSearch("");
-        fetchResults(1, "");
-      }
-    } catch (error) {
-      Alert.alert(
-        "Error",
-        error?.response?.data?.message || "Failed to create package.",
-      );
-    } finally {
-      setCreating(false);
-    }
-  };
+//       if (createdId) {
+//         // auto-select the new package and close the picker
+//         onSelect({
+//           _id: createdId,
+//           name: created?.name ?? newName.trim(),
+//           price: created?.price ?? price,
+//         });
+//       } else {
+//         // backend didn't return the doc: go back to the list and reload it
+//         setMode("list");
+//         setSearch("");
+//         fetchResults(1, "");
+//       }
+//     } catch (error) {
+//       Alert.alert(
+//         "Error",
+//         error?.response?.data?.message || "Failed to create package.",
+//       );
+//     } finally {
+//       setCreating(false);
+//     }
+//   };
 
-  const isCreate = mode === "create";
+//   const isCreate = mode === "create";
 
-  return (
-    <Modal visible={visible} animationType="fade" transparent onRequestClose={isCreate ? () => setMode("list") : onClose}>
-      <KeyboardAvoidingView
-          style={{ flex: 1 }}
-          behavior={Platform.OS === "ios" ? "padding" : "padding"}
-        >
-          <View style={styles.modalOverlay}>
-            <View style={styles.pickerContent}>
-              <View style={styles.modalHeader}>
-                {isCreate && (
-                  <TouchableOpacity onPress={() => setMode("list")} style={{ marginRight: 10 }}>
-                    <Feather name="arrow-left" size={22} color="#64748B" />
-                  </TouchableOpacity>
-                )}
-                <Text style={[styles.modalTitle, { flex: 1 }]}>
-                  {isCreate ? "New Package" : "Select Package"}
-                </Text>
-                <TouchableOpacity onPress={onClose}>
-                  <Feather name="x" size={22} color="#64748B" />
-                </TouchableOpacity>
-              </View>
+//   return (
+//     <Modal visible={visible} animationType="fade" transparent onRequestClose={isCreate ? () => setMode("list") : onClose}>
+//       <KeyboardAvoidingView
+//           style={{ flex: 1 }}
+//           behavior={Platform.OS === "ios" ? "padding" : "padding"}
+//         >
+//           <View style={styles.modalOverlay}>
+//             <View style={styles.pickerContent}>
+//               <View style={styles.modalHeader}>
+//                 {isCreate && (
+//                   <TouchableOpacity onPress={() => setMode("list")} style={{ marginRight: 10 }}>
+//                     <Feather name="arrow-left" size={22} color="#64748B" />
+//                   </TouchableOpacity>
+//                 )}
+//                 <Text style={[styles.modalTitle, { flex: 1 }]}>
+//                   {isCreate ? "New Package" : "Select Package"}
+//                 </Text>
+//                 <TouchableOpacity onPress={onClose}>
+//                   <Feather name="x" size={22} color="#64748B" />
+//                 </TouchableOpacity>
+//               </View>
 
-              {isCreate ? (
-                <ScrollView keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false}>
-                  <Text style={styles.fieldLabelFirst}>Package Name</Text>
-                  <TextInput
-                    style={styles.formInput}
-                    placeholder="e.g., Behavioral Therapy Basic"
-                    placeholderTextColor="#94A3B8"
-                    value={newName}
-                    onChangeText={setNewName}
-                  />
+//               {isCreate ? (
+//                 <ScrollView keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false}>
+//                   <Text style={styles.fieldLabelFirst}>Package Name</Text>
+//                   <TextInput
+//                     style={styles.formInput}
+//                     placeholder="e.g., Behavioral Therapy Basic"
+//                     placeholderTextColor="#94A3B8"
+//                     value={newName}
+//                     onChangeText={setNewName}
+//                   />
 
-                  <Text style={styles.fieldLabel}>Monthly Rate (PKR)</Text>
-                  <TextInput
-                    style={styles.formInput}
-                    placeholder="e.g., 15000"
-                    placeholderTextColor="#94A3B8"
-                    keyboardType="numeric"
-                    value={newRate}
-                    onChangeText={(t) => setNewRate(t.replace(/[^0-9.]/g, ""))}
-                  />
+//                   <Text style={styles.fieldLabel}>Monthly Rate (PKR)</Text>
+//                   <TextInput
+//                     style={styles.formInput}
+//                     placeholder="e.g., 15000"
+//                     placeholderTextColor="#94A3B8"
+//                     keyboardType="numeric"
+//                     value={newRate}
+//                     onChangeText={(t) => setNewRate(t.replace(/[^0-9.]/g, ""))}
+//                   />
 
-                  <TouchableOpacity
-                    style={[styles.primaryBtn, { flex: 0, marginTop: 20 }, creating && { opacity: 0.6 }]}
-                    onPress={handleCreate}
-                    disabled={creating}
-                    activeOpacity={0.85}
-                  >
-                    {creating ? (
-                      <ActivityIndicator size="small" color="#FFFFFF" />
-                    ) : (
-                      <Text style={styles.primaryBtnText}>Create & Select</Text>
-                    )}
-                  </TouchableOpacity>
-                </ScrollView>
-              ) : (
-                <>
-                  <View style={styles.pickerSearchBox}>
-                    <Feather name="search" size={18} color="#94A3B8" />
-                    <TextInput
-                      style={styles.pickerSearchInput}
-                      placeholder="Search packages..."
-                      placeholderTextColor="#94A3B8"
-                      value={search}
-                      onChangeText={setSearch}
-                    />
-                  </View>
+//                   <TouchableOpacity
+//                     style={[styles.primaryBtn, { flex: 0, marginTop: 20 }, creating && { opacity: 0.6 }]}
+//                     onPress={handleCreate}
+//                     disabled={creating}
+//                     activeOpacity={0.85}
+//                   >
+//                     {creating ? (
+//                       <ActivityIndicator size="small" color="#FFFFFF" />
+//                     ) : (
+//                       <Text style={styles.primaryBtnText}>Create & Select</Text>
+//                     )}
+//                   </TouchableOpacity>
+//                 </ScrollView>
+//               ) : (
+//                 <>
+//                   <View style={styles.pickerSearchBox}>
+//                     <Feather name="search" size={18} color="#94A3B8" />
+//                     <TextInput
+//                       style={styles.pickerSearchInput}
+//                       placeholder="Search packages..."
+//                       placeholderTextColor="#94A3B8"
+//                       value={search}
+//                       onChangeText={setSearch}
+//                     />
+//                   </View>
 
-                  <TouchableOpacity
-                    style={styles.createPackageRow}
-                    activeOpacity={0.8}
-                    onPress={() => {
-                      setNewName(search.trim());
-                      setMode("create");
-                    }}
-                  >
-                    <Feather name="plus-circle" size={18} color={colors.primary} />
-                    <Text style={styles.createPackageText}>Create new package</Text>
-                  </TouchableOpacity>
+//                   <TouchableOpacity
+//                     style={styles.createPackageRow}
+//                     activeOpacity={0.8}
+//                     onPress={() => {
+//                       setNewName(search.trim());
+//                       setMode("create");
+//                     }}
+//                   >
+//                     <Feather name="plus-circle" size={18} color={colors.primary} />
+//                     <Text style={styles.createPackageText}>Create new package</Text>
+//                   </TouchableOpacity>
 
-                  {loading ? (
-                    <ActivityIndicator
-                      size="small"
-                      color={colors.primary}
-                      style={{ marginVertical: 30 }}
-                    />
-                  ) : (
-                    <FlatList
-                      data={results}
-                      keyExtractor={(item) => String(item._id)}
-                      keyboardShouldPersistTaps="handled"
-                      showsVerticalScrollIndicator={false}
-                      onEndReached={onEndReached}
-                      onEndReachedThreshold={0.3}
-                      ListEmptyComponent={
-                        <Text style={styles.pickerEmpty}>
-                          {search ? "No packages match your search." : "No packages created yet."}
-                        </Text>
-                      }
-                      ListFooterComponent={
-                        loadingMore ? (
-                          <ActivityIndicator
-                            size="small"
-                            color={colors.primary}
-                            style={{ marginVertical: 12 }}
-                          />
-                        ) : null
-                      }
-                      renderItem={({ item }) => {
-                        const on = selectedId === item._id;
-                        return (
-                          <TouchableOpacity
-                            style={[styles.packageOption, on && styles.packageOptionOn]}
-                            activeOpacity={0.8}
-                            onPress={() => onSelect(item)}
-                          >
-                            <View style={[styles.radio, on && styles.radioOn]}>
-                              {on && <View style={styles.radioDot} />}
-                            </View>
-                            <Text style={styles.packageOptionName} numberOfLines={1}>
-                              {item.name}
-                            </Text>
-                            <Text style={styles.packageOptionPrice}>
-                              PKR {Number(item.price || 0).toLocaleString()}/mo
-                            </Text>
-                          </TouchableOpacity>
-                        );
-                      }}
-                    />
-                  )}
-                </>
-              )}
-            </View>
-          </View>
-        </KeyboardAvoidingView>
-    </Modal>
-  );
-}
+//                   {loading ? (
+//                     <ActivityIndicator
+//                       size="small"
+//                       color={colors.primary}
+//                       style={{ marginVertical: 30 }}
+//                     />
+//                   ) : (
+//                     <FlatList
+//                       data={results}
+//                       keyExtractor={(item) => String(item._id)}
+//                       keyboardShouldPersistTaps="handled"
+//                       showsVerticalScrollIndicator={false}
+//                       onEndReached={onEndReached}
+//                       onEndReachedThreshold={0.3}
+//                       ListEmptyComponent={
+//                         <Text style={styles.pickerEmpty}>
+//                           {search ? "No packages match your search." : "No packages created yet."}
+//                         </Text>
+//                       }
+//                       ListFooterComponent={
+//                         loadingMore ? (
+//                           <ActivityIndicator
+//                             size="small"
+//                             color={colors.primary}
+//                             style={{ marginVertical: 12 }}
+//                           />
+//                         ) : null
+//                       }
+//                       renderItem={({ item }) => {
+//                         const on = selectedId === item._id;
+//                         return (
+//                           <TouchableOpacity
+//                             style={[styles.packageOption, on && styles.packageOptionOn]}
+//                             activeOpacity={0.8}
+//                             onPress={() => onSelect(item)}
+//                           >
+//                             <View style={[styles.radio, on && styles.radioOn]}>
+//                               {on && <View style={styles.radioDot} />}
+//                             </View>
+//                             <Text style={styles.packageOptionName} numberOfLines={1}>
+//                               {item.name}
+//                             </Text>
+//                             <Text style={styles.packageOptionPrice}>
+//                               PKR {Number(item.price || 0).toLocaleString()}/mo
+//                             </Text>
+//                           </TouchableOpacity>
+//                         );
+//                       }}
+//                     />
+//                   )}
+//                 </>
+//               )}
+//             </View>
+//           </View>
+//         </KeyboardAvoidingView>
+//     </Modal>
+//   );
+// }
 
 export default function ChildFormScreen({ navigation, route }) {
   const insets = useSafeAreaInsets();
@@ -1319,7 +1320,7 @@ export default function ChildFormScreen({ navigation, route }) {
           )}
         </View>
       </KeyboardAvoidingView>
-
+      
       <PackagePickerModal
         visible={isPackagePickerOpen}
         selectedId={selectedPackage?._id}
@@ -1662,7 +1663,7 @@ const styles = StyleSheet.create({
     paddingVertical: 10,
     paddingHorizontal: 4,
   },
-  createPackageText: { fontSize: 14, fontFamily: fonts.semiBold, color: colors.primary },
+  createPackageText: { fontSize: fontSize(14), fontFamily: fonts.semiBold, color: colors.primary },
   passwordButton: {
     flexDirection: "row",
     alignItems: "center",

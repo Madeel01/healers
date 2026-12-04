@@ -97,6 +97,8 @@ const {
   bulkPostponeAppointments,
   bulkCancelAppointments,
   updateAdminAttendance,
+  getAvailableServices,
+  getSessionFeeInfo,
 } = require("../controllers/adminController");
 const { getUsersByRole, getParents } = require("../controllers/CommonController");
 const { uploadBroadcastAttachment } = require("../utils/broadcastUpload");
@@ -113,6 +115,7 @@ router.post("/appointments/bulk-cancel", protect, requirePermission("scheduling"
 router.post("/children/:childId/custom-week-options", protect, requirePermission("scheduling"),getChildCustomWeekOptions);
 router.post("/children/:childId/custom-schedule/preview", protect, requirePermission("scheduling"),previewChildCustomSchedule);
 router.post("/children/:childId/custom-schedule", protect, requirePermission("scheduling"),saveChildCustomSchedule);
+router.get("/children/:childId/session-fee-info", protect, requirePermission("scheduling"),getSessionFeeInfo);
 router.delete(
   "/batches/:batchId/assignments/:assignmentId/sessions/:sessionId",
   protect,
@@ -198,6 +201,7 @@ router.put("/scheduling/availability/:id", protect, requirePermission("therapist
 router.delete("/scheduling/availability/:id", protect, requirePermission("therapists"),deleteAvailability);
 
 router.get("/packages", protect, requirePermission("fees"),getAllPackages);
+router.get("/packages/available-services", protect, requirePermission("fees"),getAvailableServices);
 router.get("/packages/:packageId", protect, requirePermission("fees"),getPackageById);
 router.post("/packages/", protect, requirePermission("fees"),createPackage);
 router.put("/packages/:packageId", protect, requirePermission("fees"),updatePackage);

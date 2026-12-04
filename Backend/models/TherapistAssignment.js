@@ -31,6 +31,13 @@ const therapistAssignmentSchema = new mongoose.Schema(
       required: false,
       default: 0,
     },
+    sessionFees: {
+      "30":  { type: Number, min: [0, "Fee cannot be negative."], default: null },
+      "45":  { type: Number, min: [0, "Fee cannot be negative."], default: null },
+      "60":  { type: Number, min: [0, "Fee cannot be negative."], default: null },
+      "90":  { type: Number, min: [0, "Fee cannot be negative."], default: null },
+      "120": { type: Number, min: [0, "Fee cannot be negative."], default: null },
+    },
   },
   {
     timestamps: true,
