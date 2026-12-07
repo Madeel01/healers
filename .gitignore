@@ -10,6 +10,9 @@ node_modules/
 .claude/
 /android
 /ios
+healers-web/
+healers-portal-web/
+Healers-android-backup/
 
 # Firebase Admin SDK credentials
 /Backend/config/*firebase-adminsdk*.json
