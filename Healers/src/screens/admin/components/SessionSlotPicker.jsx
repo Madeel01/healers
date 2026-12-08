@@ -33,7 +33,7 @@ const fromKey = (k) => {
   const [y, m, d] = k.split("-").map(Number);
   return new Date(y, m - 1, d);
 };
-
+const SLOT_GAPS = [15, 30, 45, 60];
 const CHIP_WIDTH = 58;
 const CHIP_GAP = 8;
 const ITEM_SIZE = CHIP_WIDTH + CHIP_GAP;
@@ -86,6 +86,23 @@ export default function SessionSlotPicker({
   const [slots, setSlots] = useState([]);
   const [loading, setLoading] = useState(false);
   const [message, setMessage] = useState("");
+  const [slotGap, setSlotGap] = useState(60);
+  const [allowPast, setAllowPast] = useState(false);
+  const [showPicker, setShowPicker] = useState(false);
+  const [slot, setSlot] = useState(null);
+  const [state, setState] = useState({ slots: [], loading: false, message: "" });
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (visible) {
+      setDate(null);
+      setSlotGap(60);
+      setAllowPast(false);
+      setSlot(null);
+      setShowPicker(false);
+      setState({ slots: [], loading: false, message: "" });
+    }
+  }, [visible, appointment?.id]);
 
   // keep onChange stable so memoized children don't re-render
   const onChangeRef = useRef(onChange);

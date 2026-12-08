@@ -79,7 +79,22 @@ const getDefaultDueDate = () => {
   date.setDate(date.getDate() + 7);
   return formatDate(date);
 };
+const getCurrentMonthKey = () => formatDate(getStartOfToday()).slice(0, 7);
 
+const shiftMonthKey = (monthKey, delta) => {
+  const [y, m] = String(monthKey || getCurrentMonthKey()).split("-").map(Number);
+  const d = new Date(y, (m - 1) + delta, 1);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
+};
+
+const formatBillingMonthLabel = (monthKey) => {
+  if (!monthKey || !/^\d{4}-\d{2}$/.test(monthKey)) return monthKey || "";
+  const [y, m] = monthKey.split("-").map(Number);
+  return new Date(y, m - 1, 1).toLocaleDateString("en-US", {
+    month: "long",
+    year: "numeric",
+  });
+};
 const getInitials = (name = "") => {
   if (!name) return "C";
   return name
@@ -120,7 +135,14 @@ export default function CreateNewInvoiceScreen({ navigation, route }) {
   const scheduleBillingMonth = route?.params?.billingMonth || null;
   const existingDraft = route?.params?.existingDraft || null;
   const regenerateFromInvoice = route?.params?.regenerateFromInvoice || null;
+  const initialBillingMonth =
+    scheduleBillingMonth ||
+    regenerateFromInvoice?.billingMonth ||
+    getCurrentMonthKey();
 
+  const [allowOldMonth, setAllowOldMonth] = useState(
+    Boolean(initialBillingMonth < getCurrentMonthKey())
+  );
   const [childSearch, setChildSearch] = useState("");
   const [children, setChildren] = useState([]);
   const [selectedChild, setSelectedChild] = useState(null);
@@ -128,12 +150,14 @@ export default function CreateNewInvoiceScreen({ navigation, route }) {
   const [childrenLoadingMore, setChildrenLoadingMore] = useState(false);
   const [childPage, setChildPage] = useState(1);
   const [childHasMore, setChildHasMore] = useState(false);
+  const [billingMonth, setBillingMonth] = useState(initialBillingMonth);
   const [invoiceDate, setInvoiceDate] = useState(getTodayDate());
   const [dueDate, setDueDate] = useState(getDefaultDueDate());
   const [showInvoiceDatePicker, setShowInvoiceDatePicker] = useState(false);
   const [showDueDatePicker, setShowDueDatePicker] = useState(false);
   const [submitting, setSubmitting] = useState(false);
-  const [priceMode, setPriceMode] = useState("package");  
+  const [priceMode, setPriceMode] = useState("package");
+  
 
   const [items, setItems] = useState([
     {
@@ -146,10 +170,32 @@ export default function CreateNewInvoiceScreen({ navigation, route }) {
       childID: null,
     },
   ]);
-  const todayMinDate = getStartOfToday();
+    const todayMinDate = getStartOfToday();
   const parsedInvoiceDate = parseDate(invoiceDate);
-  const dueDateMinDate =
-    parsedInvoiceDate > todayMinDate ? parsedInvoiceDate : todayMinDate;
+  const invoiceDateMin = allowOldMonth ? undefined : todayMinDate;
+  const dueDateMinDate = allowOldMonth
+    ? parsedInvoiceDate
+    : parsedInvoiceDate > todayMinDate
+      ? parsedInvoiceDate
+      : todayMinDate;
+
+  const toggleAllowOldMonth = () => {
+    setAllowOldMonth((prev) => {
+      const next = !prev;
+      if (!next) {
+        const curMonth = getCurrentMonthKey();
+        if (billingMonth < curMonth) setBillingMonth(curMonth);
+        if (parseDate(invoiceDate) < todayMinDate) {
+          const todayStr = getTodayDate();
+          setInvoiceDate(todayStr);
+          if (parseDate(dueDate) < todayMinDate) {
+            setDueDate(getDefaultDueDate());
+          }
+        }
+      }
+      return next;
+    });
+  };
 
   const openInvoiceDatePicker = () => {
     setShowDueDatePicker(false);
@@ -169,9 +215,14 @@ export default function CreateNewInvoiceScreen({ navigation, route }) {
 
     const picked = new Date(selectedDate);
     picked.setHours(0, 0, 0, 0);
-    const safePicked = picked < todayMinDate ? todayMinDate : picked;
+    const safePicked = !allowOldMonth && picked < todayMinDate ? todayMinDate : picked;
     const formatted = formatDate(safePicked);
     setInvoiceDate(formatted);
+
+    // Sync billingMonth to picked invoiceDate month when not locked to scheduleBillingMonth
+    if (!scheduleBillingMonth && !regenerateFromInvoice?.billingMonth) {
+      setBillingMonth(formatted.slice(0, 7));
+    }
 
     // Keep Due Date >= Invoice Date
     if (parseDate(dueDate) < safePicked) {
@@ -378,14 +429,27 @@ export default function CreateNewInvoiceScreen({ navigation, route }) {
 
     setSelectedChild(scheduleChild);
 
+    if (scheduleBillingMonth) {
+      setBillingMonth(scheduleBillingMonth);
+      if (scheduleBillingMonth < getCurrentMonthKey()) {
+        setAllowOldMonth(true);
+      }
+    }
     if (existingDraft?.payload) {
       const draftInvDate = existingDraft.payload.invoiceDate || getTodayDate();
       const draftDueDate = existingDraft.payload.dueDate || getDefaultDueDate();
+      const isOld =
+        (existingDraft.payload.billingMonth || scheduleBillingMonth || "") <
+        getCurrentMonthKey();
       setInvoiceDate(
-        parseDate(draftInvDate) < getStartOfToday() ? getTodayDate() : draftInvDate
+        !isOld && parseDate(draftInvDate) < getStartOfToday()
+          ? getTodayDate()
+          : draftInvDate
       );
       setDueDate(
-        parseDate(draftDueDate) < getStartOfToday() ? getDefaultDueDate() : draftDueDate
+        !isOld && parseDate(draftDueDate) < getStartOfToday()
+          ? getDefaultDueDate()
+          : draftDueDate
       );
 
       const first = existingDraft.payload.items?.[0];
@@ -596,6 +660,7 @@ export default function CreateNewInvoiceScreen({ navigation, route }) {
       billingMonth:
         scheduleBillingMonth ||
         regenerateFromInvoice?.billingMonth ||
+        billingMonth ||
         invoiceDate.slice(0, 7),
 
       items: items.map((item) => {
@@ -1053,7 +1118,7 @@ export default function CreateNewInvoiceScreen({ navigation, route }) {
               )}
           </View>
 
-                    <View style={styles.card}>
+          <View style={styles.card}>
             <View style={styles.cardHeader}>
               <Feather
                 name="file-text"
@@ -1062,7 +1127,59 @@ export default function CreateNewInvoiceScreen({ navigation, route }) {
               />
               <Text style={styles.cardHeaderTitle}>Billing Details</Text>
             </View>
+            <TouchableOpacity
+              style={styles.oldMonthCheckRow}
+              onPress={toggleAllowOldMonth}
+              activeOpacity={0.8}
+            >
+              <View style={[styles.checkboxBox, allowOldMonth && styles.checkboxBoxOn]}>
+                {allowOldMonth && <Feather name="check" size={14} color="#FFFFFF" />}
+              </View>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.oldMonthTitle}>Create old / past month invoice</Text>
+                <Text style={styles.oldMonthSub}>
+                  Check to select a previous billing month and past invoice dates.
+                </Text>
+              </View>
+            </TouchableOpacity>
 
+            {/* Billing Month Selector */}
+            <View style={{ marginBottom: hp(12) }}>
+              <Text style={styles.inputLabel}>Billing Month</Text>
+              <View style={styles.monthStepper}>
+                <TouchableOpacity
+                  style={[
+                    styles.monthStepBtn,
+                    (!allowOldMonth && billingMonth <= getCurrentMonthKey()) ||
+                    Boolean(scheduleBillingMonth)
+                      ? { opacity: 0.35 }
+                      : null,
+                  ]}
+                  disabled={
+                    Boolean(scheduleBillingMonth) ||
+                    (!allowOldMonth && billingMonth <= getCurrentMonthKey())
+                  }
+                  onPress={() => setBillingMonth((m) => shiftMonthKey(m, -1))}
+                >
+                  <Feather name="chevron-left" size={fontSize(18)} color={colors.primary} />
+                </TouchableOpacity>
+
+                <Text style={styles.monthStepText}>
+                  {formatBillingMonthLabel(billingMonth)}
+                </Text>
+
+                <TouchableOpacity
+                  style={[
+                    styles.monthStepBtn,
+                    Boolean(scheduleBillingMonth) ? { opacity: 0.35 } : null,
+                  ]}
+                  disabled={Boolean(scheduleBillingMonth)}
+                  onPress={() => setBillingMonth((m) => shiftMonthKey(m, 1))}
+                >
+                  <Feather name="chevron-right" size={fontSize(18)} color={colors.primary} />
+                </TouchableOpacity>
+              </View>
+            </View>
             <View style={styles.row}>
               {/* Invoice Date */}
               <View style={styles.halfColumn}>
@@ -1125,14 +1242,15 @@ export default function CreateNewInvoiceScreen({ navigation, route }) {
                         </TouchableOpacity>
                       </View>
                       <DateTimePicker
+                        key={`inv-date-${allowOldMonth ? "past" : "future"}`}
                         value={
-                          parsedInvoiceDate < todayMinDate
-                            ? todayMinDate
+                          invoiceDateMin && parsedInvoiceDate < invoiceDateMin
+                            ? invoiceDateMin
                             : parsedInvoiceDate
                         }
                         mode="date"
-                        display="spinner"
-                        minimumDate={todayMinDate}
+                        display={Platform.OS === "ios" ? "spinner" : "default"}
+                        minimumDate={invoiceDateMin}
                         onValueChange={handleInvoiceDateChange}
                       />
                     </View>
@@ -1140,15 +1258,16 @@ export default function CreateNewInvoiceScreen({ navigation, route }) {
                 </Modal>
               ) : (
                 <DateTimePicker
-                  value={
-                    parsedInvoiceDate < todayMinDate
-                      ? todayMinDate
-                      : parsedInvoiceDate
-                  }
-                  mode="date"
-                  display="default"
-                  minimumDate={todayMinDate}
-                  onValueChange={handleInvoiceDateChange}
+                        key={`inv-date-${allowOldMonth ? "past" : "future"}`}
+                        value={
+                          invoiceDateMin && parsedInvoiceDate < invoiceDateMin
+                            ? invoiceDateMin
+                            : parsedInvoiceDate
+                        }
+                        mode="date"
+                        display={Platform.OS === "ios" ? "spinner" : "default"}
+                        minimumDate={invoiceDateMin}
+                        onValueChange={handleInvoiceDateChange}
                 />
               ))}
 
@@ -2065,5 +2184,65 @@ const styles = StyleSheet.create({
     fontSize: fontSize(15),
     fontFamily: fonts.semiBold,
     color: colors.primary,
+  },
+    oldMonthCheckRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+    padding: 10,
+    marginBottom: hp(12),
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: "#E2E8F0",
+    backgroundColor: "#F8FAFC",
+  },
+  checkboxBox: {
+    width: 20,
+    height: 20,
+    borderRadius: 5,
+    borderWidth: 2,
+    borderColor: "#94A3B8",
+    backgroundColor: "#FFFFFF",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  checkboxBoxOn: {
+    borderColor: colors.primary,
+    backgroundColor: colors.primary,
+  },
+  oldMonthTitle: {
+    fontSize: fontSize(13),
+    fontFamily: fonts.semiBold,
+    color: "#0F172A",
+  },
+  oldMonthSub: {
+    fontSize: fontSize(11),
+    fontFamily: fonts.regular,
+    color: "#64748B",
+    marginTop: 1,
+  },
+  monthStepper: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    borderWidth: 1,
+    borderColor: "#E2E8F0",
+    borderRadius: 10,
+    backgroundColor: "#FFFFFF",
+    paddingHorizontal: 8,
+    height: hp(46),
+  },
+  monthStepBtn: {
+    width: 34,
+    height: 34,
+    borderRadius: 8,
+    backgroundColor: "#EFF6FF",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  monthStepText: {
+    fontSize: fontSize(14),
+    fontFamily: fonts.semiBold,
+    color: "#0F172A",
   },
 });

@@ -1,28 +1,30 @@
-import React, {
-  useCallback,
-  useMemo,
-  useRef,
-  useState,
-} from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import {
   ActivityIndicator,
+  Alert,
   FlatList,
+  Modal,
   RefreshControl,
   ScrollView,
   StatusBar,
   StyleSheet,
   Text,
-  Alert,
-  Modal,
+  TextInput,
   TouchableOpacity,
+  KeyboardAvoidingView,
+  Platform,
   View,
 } from 'react-native';
 
 import Feather from '@expo/vector-icons/Feather';
 import { useFocusEffect } from '@react-navigation/native';
 
-import { getAdminAttendanceApi, updateAdminAttendanceApi } from '../../api/admin/api';
+import {
+  getAdminAttendanceApi,
+  getUsersByRole,
+  updateAdminAttendanceApi,
+} from '../../api/admin/api';
 import { fonts } from '../../styles/theme';
 import { formatTo12Hour } from '../../utils/hoursformat';
 import {
@@ -288,6 +290,37 @@ const AdminAttendanceReportScreen = ({ navigation }) => {
   const [loadingMore, setLoadingMore] = useState(false);
   const [hasMore, setHasMore] = useState(false);
 
+  const [selectedUser, setSelectedUser] = useState(null);
+  const [userPickerOpen, setUserPickerOpen] = useState(false);
+  const [userSearch, setUserSearch] = useState("");
+  const [userOptions, setUserOptions] = useState([]);
+  const [loadingUsers, setLoadingUsers] = useState(false);
+
+  useEffect(() => {
+    if (!userPickerOpen) return;
+    let alive = true;
+    setLoadingUsers(true);
+    const timer = setTimeout(async () => {
+      try {
+        const res = await getUsersByRole({
+          role: attendanceType === "therapist" ? "Therapist" : "Child",
+          search: userSearch.trim(),
+        });
+        if (alive) {
+          setUserOptions(Array.isArray(res?.data) ? res.data : []);
+        }
+      } catch (e) {
+        if (alive) setUserOptions([]);
+      } finally {
+        if (alive) setLoadingUsers(false);
+      }
+    }, 250);
+    return () => {
+      alive = false;
+      clearTimeout(timer);
+    };
+  }, [userPickerOpen, attendanceType, userSearch]);
+
   const pageRef = useRef(1);
   const requestIdRef = useRef(0);
   const requestLockRef = useRef(false);
@@ -353,6 +386,11 @@ const AdminAttendanceReportScreen = ({ navigation }) => {
           month: selectedDate.getMonth() + 1,
           page: nextPage,
           limit: PAGE_SIZE,
+          ...(selectedUser?._id
+            ? attendanceType === "therapist"
+              ? { therapistId: selectedUser._id }
+              : { childId: selectedUser._id }
+            : {}),
         };
 
         const response = await getAdminAttendanceApi(params);
@@ -422,7 +460,7 @@ const AdminAttendanceReportScreen = ({ navigation }) => {
         }
       }
     },
-    [attendanceType, selectedDate],
+    [attendanceType, selectedDate, selectedUser],
   );
 
   useFocusEffect(
@@ -484,7 +522,8 @@ const AdminAttendanceReportScreen = ({ navigation }) => {
 
   const handleAttendanceType = (type) => {
     if (attendanceType === type) return;
-
+    setSelectedUser(null);
+    setUserSearch("");
     setAttendanceType(type);
   };
 
@@ -1037,8 +1076,46 @@ const AdminAttendanceReportScreen = ({ navigation }) => {
             Therapist
           </Text>
         </TouchableOpacity>
+            {/* Filter by specific Child / Therapist */}
+      {/* <View style={styles.userFilterCard}>
+        <TouchableOpacity
+          style={styles.userFilterBtn}
+          activeOpacity={0.8}
+          onPress={() => {
+            setUserSearch("");
+            setUserPickerOpen(true);
+          }}
+        >
+          <Feather name="search" size={fontSize(16)} color={COLORS.primary} />
+          <Text
+            style={[
+              styles.userFilterText,
+              !selectedUser && { color: COLORS.secondary },
+            ]}
+            numberOfLines={1}
+          >
+            {selectedUser
+              ? selectedUser.fullName || selectedUser.name
+              : attendanceType === "therapist"
+                ? "All Therapists — Tap to filter specific therapist"
+                : "All Children — Tap to filter specific child"}
+          </Text>
+          {selectedUser ? (
+            <TouchableOpacity
+              onPress={(e) => {
+                e.stopPropagation();
+                setSelectedUser(null);
+              }}
+              hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+            >
+              <Feather name="x-circle" size={fontSize(18)} color={COLORS.red} />
+            </TouchableOpacity>
+          ) : (
+            <Feather name="chevron-down" size={fontSize(16)} color={COLORS.secondary} />
+          )}
+        </TouchableOpacity>
+      </View> */}
       </View>
-
       <View style={styles.filterCard}>
         <Text style={styles.sectionHeading}>
           Select Attendance Period
@@ -1055,8 +1132,8 @@ const AdminAttendanceReportScreen = ({ navigation }) => {
 
       {renderSummary()}
 
-      <View style={styles.recordsHeading}>
-        <View>
+            <View style={styles.recordsHeading}>
+        <View style={{ flex: 1 }}>
           <Text style={styles.recordsTitle}>
             Attendance Records
           </Text>
@@ -1066,17 +1143,52 @@ const AdminAttendanceReportScreen = ({ navigation }) => {
           </Text>
         </View>
 
-        <TouchableOpacity
-          style={styles.refreshButton}
-          onPress={handleRefresh}
-        >
-          <Feather
-            name="refresh-cw"
-            size={fontSize(17)}
-            color={COLORS.primary}
-          />
-        </TouchableOpacity>
+        <View style={styles.headerActionRow}>
+          <TouchableOpacity
+            style={[
+              styles.filterIconButton,
+              selectedUser && styles.filterIconButtonActive,
+            ]}
+            onPress={() => {
+              setUserSearch("");
+              setUserPickerOpen(true);
+            }}
+          >
+            <Feather
+              name="filter"
+              size={fontSize(17)}
+              color={selectedUser ? COLORS.white : COLORS.primary}
+            />
+            {!!selectedUser && <View style={styles.filterActiveDot} />}
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            style={styles.refreshButton}
+            onPress={handleRefresh}
+          >
+            <Feather
+              name="refresh-cw"
+              size={fontSize(17)}
+              color={COLORS.primary}
+            />
+          </TouchableOpacity>
+        </View>
       </View>
+
+      {!!selectedUser && (
+        <View style={styles.activeFilterChip}>
+          <Feather name="user" size={fontSize(14)} color={COLORS.primary} />
+          <Text style={styles.activeFilterChipText} numberOfLines={1}>
+            Filtered: {selectedUser.fullName || selectedUser.name}
+          </Text>
+          <TouchableOpacity
+            onPress={() => setSelectedUser(null)}
+            hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+          >
+            <Feather name="x-circle" size={fontSize(16)} color={COLORS.red} />
+          </TouchableOpacity>
+        </View>
+      )}
     </View>
   );
   const openEdit = (item) => {
@@ -1208,6 +1320,126 @@ const AdminAttendanceReportScreen = ({ navigation }) => {
             </TouchableOpacity>
           </TouchableOpacity>
         </Modal>
+              {/* Specific Child / Therapist Picker Modal */}
+            {/* Specific Child / Therapist Picker Modal */}
+      <Modal
+        visible={userPickerOpen}
+        transparent
+        animationType="slide"
+        statusBarTranslucent
+        onRequestClose={() => setUserPickerOpen(false)}
+      >
+        <KeyboardAvoidingView
+          style={styles.userModalOverlay}
+          behavior={Platform.OS === "ios" ? "padding" : "height"}
+          keyboardVerticalOffset={0}
+        >
+          <TouchableOpacity
+            style={styles.userModalBackdrop}
+            activeOpacity={1}
+            onPress={() => setUserPickerOpen(false)}
+          />
+          <View style={styles.userModalSheet}>
+            <View style={styles.userModalHeader}>
+              <Text style={styles.userModalTitle}>
+                {attendanceType === "therapist"
+                  ? "Select Therapist"
+                  : "Select Child"}
+              </Text>
+              <TouchableOpacity onPress={() => setUserPickerOpen(false)}>
+                <Feather name="x" size={fontSize(20)} color={COLORS.secondary} />
+              </TouchableOpacity>
+            </View>
+
+            <View style={styles.userSearchBox}>
+              <Feather name="search" size={fontSize(16)} color={COLORS.secondary} />
+              <TextInput
+                style={styles.userSearchInput}
+                placeholder={
+                  attendanceType === "therapist"
+                    ? "Search therapist by name..."
+                    : "Search child by name..."
+                }
+                placeholderTextColor={COLORS.secondary}
+                value={userSearch}
+                onChangeText={setUserSearch}
+              />
+              {!!userSearch && (
+                <TouchableOpacity onPress={() => setUserSearch("")}>
+                  <Feather name="x" size={fontSize(16)} color={COLORS.secondary} />
+                </TouchableOpacity>
+              )}
+            </View>
+
+            <TouchableOpacity
+              style={[
+                styles.userOptionRow,
+                !selectedUser && styles.userOptionRowActive,
+              ]}
+              onPress={() => {
+                setSelectedUser(null);
+                setUserPickerOpen(false);
+              }}
+            >
+              <Text style={styles.userOptionName}>
+                {attendanceType === "therapist"
+                  ? "All Therapists"
+                  : "All Children"}
+              </Text>
+              {!selectedUser && (
+                <Feather name="check" size={fontSize(16)} color={COLORS.primary} />
+              )}
+            </TouchableOpacity>
+
+            {loadingUsers ? (
+              <ActivityIndicator
+                color={COLORS.primary}
+                style={{ marginVertical: 20 }}
+              />
+            ) : (
+              <FlatList
+                data={userOptions}
+                keyExtractor={(u) => String(u._id || u.id)}
+                keyboardShouldPersistTaps="handled"
+                style={{ maxHeight: hp(400) }}
+                ListEmptyComponent={
+                  <Text style={styles.userEmptyText}>No users found.</Text>
+                }
+                renderItem={({ item: u }) => {
+                  const id = String(u._id || u.id);
+                  const active = selectedUser && String(selectedUser._id) === id;
+                  return (
+                    <TouchableOpacity
+                      style={[
+                        styles.userOptionRow,
+                        active && styles.userOptionRowActive,
+                      ]}
+                      onPress={() => {
+                        setSelectedUser({
+                          _id: id,
+                          fullName: u.fullName || u.name,
+                        });
+                        setUserPickerOpen(false);
+                      }}
+                    >
+                      <Text style={styles.userOptionName} numberOfLines={1}>
+                        {u.fullName || u.name}
+                      </Text>
+                      {active && (
+                        <Feather
+                          name="check"
+                          size={fontSize(16)}
+                          color={COLORS.primary}
+                        />
+                      )}
+                    </TouchableOpacity>
+                  );
+                }}
+              />
+            )}
+          </View>
+        </KeyboardAvoidingView>
+      </Modal>
     </View>
   );
 };
@@ -1707,4 +1939,137 @@ const styles = StyleSheet.create({
     marginTop: hp(18),
   },
   saveText: { fontSize: fontSize(15), fontFamily: fonts.semiBold, color: "#FFFFFF" },
+    userFilterCard: {
+    marginBottom: hp(1.4),
+  },
+  userFilterBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+    backgroundColor: COLORS.white,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    borderRadius: 12,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+  },
+  userFilterText: {
+    flex: 1,
+    fontSize: fontSize(13.5),
+    fontFamily: fonts.medium,
+    color: COLORS.text,
+  },
+  userModalHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    marginBottom: 12,
+  },
+  userModalTitle: {
+    fontSize: fontSize(16),
+    fontFamily: fonts.bold,
+    color: COLORS.text,
+  },
+  userSearchBox: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    backgroundColor: COLORS.grayLight,
+    borderRadius: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    marginBottom: 10,
+  },
+  userSearchInput: {
+    flex: 1,
+    fontSize: fontSize(14),
+    fontFamily: fonts.regular,
+    color: COLORS.text,
+    paddingVertical: 2,
+  },
+  userOptionRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    paddingVertical: 12,
+    paddingHorizontal: 12,
+    borderRadius: 10,
+    borderBottomWidth: 1,
+    borderBottomColor: COLORS.grayLight,
+  },
+  userOptionRowActive: {
+    backgroundColor: COLORS.primaryLight,
+  },
+  userOptionName: {
+    flex: 1,
+    fontSize: fontSize(14),
+    fontFamily: fonts.medium,
+    color: COLORS.text,
+  },
+  userEmptyText: {
+    textAlign: "center",
+    color: COLORS.secondary,
+    fontFamily: fonts.regular,
+    paddingVertical: 20,
+  },
+    headerActionRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+  },
+  filterIconButton: {
+    width: wp(38),
+    height: wp(38),
+    borderRadius: wp(12),
+    backgroundColor: COLORS.primaryLight,
+    alignItems: "center",
+    justifyContent: "center",
+    position: "relative",
+  },
+  filterIconButtonActive: {
+    backgroundColor: COLORS.primary,
+  },
+  filterActiveDot: {
+    position: "absolute",
+    top: 6,
+    right: 6,
+    width: 7,
+    height: 7,
+    borderRadius: 4,
+    backgroundColor: "#FACC15",
+  },
+  activeFilterChip: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    backgroundColor: COLORS.primaryLight,
+    borderWidth: 1,
+    borderColor: "#BFDBFE",
+    borderRadius: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    marginBottom: 10,
+  },
+  activeFilterChipText: {
+    flex: 1,
+    fontSize: fontSize(13),
+    fontFamily: fonts.semiBold,
+    color: COLORS.primary,
+  },
+  userModalOverlay: {
+    flex: 1,
+    backgroundColor: "rgba(15, 23, 42, 0.45)",
+    justifyContent: "flex-end",
+  },
+  userModalBackdrop: {
+    flex: 1,
+  },
+  userModalSheet: {
+    backgroundColor: COLORS.white,
+    borderTopLeftRadius: 20,
+    borderTopRightRadius: 20,
+    padding: 18,
+    paddingBottom: Platform.OS === "ios" ? 28 : 18,
+    maxHeight: "82%",
+  },
 });

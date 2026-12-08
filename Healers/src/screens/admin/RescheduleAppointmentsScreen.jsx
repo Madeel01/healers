@@ -15,7 +15,7 @@ import {
 import { colors, fonts } from "../../styles/theme";
 import { formatTo12Hour } from "../../utils/hoursformat";
 import { fontSize, hp, wp } from "../../utils/responsive";
-
+const SLOT_GAPS = [15, 30, 45, 60];
 const pad = (n) => String(n).padStart(2, "0");
 const toKey = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 const fromKey = (k) => {
@@ -75,6 +75,9 @@ export default function RescheduleAppointmentsScreen({ navigation, route }) {
   const [tpItems, setTpItems] = useState([]);
   const [tpLoading, setTpLoading] = useState(false);
 
+  const [slotGap, setSlotGap] = useState(60);
+  const [allowPast, setAllowPast] = useState(false);
+
   const active = items.find((a) => a.id === activeId);
   const p = plan[activeId] || {};
   const therapistId = String(p.therapistId || active?.therapistId || "");
@@ -92,7 +95,13 @@ export default function RescheduleAppointmentsScreen({ navigation, route }) {
     }
     let alive = true;
     setSlotState({ slots: [], loading: true, message: "" });
-    getChildCustomSlotOptions(active.childId, { therapistId, date, sessionMinutes: minutes })
+    getChildCustomSlotOptions(active.childId, {
+      therapistId,
+      date,
+      sessionMinutes: minutes,
+      slotGap,
+      allowPast,
+    })
       .then((res) => {
         if (alive) setSlotState({ slots: res?.data?.slots || [], loading: false, message: res?.data?.reason || "" });
       })
@@ -108,7 +117,7 @@ export default function RescheduleAppointmentsScreen({ navigation, route }) {
     return () => {
       alive = false;
     };
-  }, [activeId, therapistId, date, minutes]);
+  }, [activeId, therapistId, date, minutes, slotGap, allowPast]);
 
   // same speciality wale therapists
   useEffect(() => {
@@ -173,6 +182,8 @@ export default function RescheduleAppointmentsScreen({ navigation, route }) {
           date: plan[a.id].date,
           startTime: plan[a.id].slot.startTime,
           endTime: plan[a.id].slot.endTime,
+          slotGap,
+          allowPast,
         })),
       );
       const results = res?.data?.results || [];
@@ -299,7 +310,42 @@ export default function RescheduleAppointmentsScreen({ navigation, route }) {
                 </View>
               </>
             )}
+                        {/* Slot time gap */}
+            <Text style={styles.label}>Slot time gap</Text>
+            <View style={styles.gapRow}>
+              {SLOT_GAPS.map((g) => (
+                <TouchableOpacity
+                  key={g}
+                  style={[styles.gapBtn, slotGap === g && styles.gapBtnOn]}
+                  onPress={() => {
+                    setSlotGap(g);
+                    patch(activeId, { slot: null });
+                  }}
+                  activeOpacity={0.8}
+                >
+                  <Text style={[styles.gapText, slotGap === g && styles.gapTextOn]}>
+                    {g} min
+                  </Text>
+                </TouchableOpacity>
+              ))}
+            </View>
 
+            {/* Allow past / old date checkbox */}
+            <TouchableOpacity
+              style={styles.pastCheckRow}
+              onPress={() => setAllowPast((prev) => !prev)}
+              activeOpacity={0.8}
+            >
+              <View style={[styles.checkboxBox, allowPast && styles.checkboxBoxOn]}>
+                {allowPast && <Feather name="check" size={14} color="#FFFFFF" />}
+              </View>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.pastCheckTitle}>Allow past / old date</Text>
+                <Text style={styles.pastCheckSub}>
+                  Check to pick previous dates from the calendar.
+                </Text>
+              </View>
+            </TouchableOpacity>
             {/* date: week days ya single date */}
             <Text style={styles.label}>New date</Text>
             {p.custom && date ? (
@@ -379,11 +425,12 @@ export default function RescheduleAppointmentsScreen({ navigation, route }) {
 
       {showPicker && (
         <DateTimePicker
+          key={`resched-${allowPast ? "past" : "future"}`}
           value={fromKey(date || week[0].key)}
           mode="date"
           display={Platform.OS === "ios" ? "inline" : "default"}
-          minimumDate={fromKey(week[0].key)}
-          onValueChange={onPickDate} // jo prop aap ke Postpone modal mein chal raha hai wahi
+          minimumDate={allowPast ? undefined : fromKey(week[0].key)}
+          onValueChange={onPickDate}
           accentColor={colors.primary}
           themeVariant="light"
         />
@@ -501,4 +548,41 @@ const styles = StyleSheet.create({
     alignItems: "center", justifyContent: "center",
   },
   primaryText: { fontSize: fontSize(15), fontFamily: fonts.semiBold, color: "#FFFFFF" },
+    gapRow: { flexDirection: "row", gap: 8, marginBottom: 4 },
+  gapBtn: {
+    flex: 1,
+    paddingVertical: 9,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: "#CBD5E1",
+    backgroundColor: "#FFFFFF",
+    alignItems: "center",
+  },
+  gapBtnOn: { backgroundColor: colors.primary, borderColor: colors.primary },
+  gapText: { fontSize: fontSize(12), fontFamily: fonts.semiBold, color: "#334155" },
+  gapTextOn: { color: "#FFFFFF" },
+  pastCheckRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+    marginTop: 12,
+    padding: 10,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: "#E2E8F0",
+    backgroundColor: "#FFFFFF",
+  },
+  checkboxBox: {
+    width: 20,
+    height: 20,
+    borderRadius: 5,
+    borderWidth: 2,
+    borderColor: "#94A3B8",
+    backgroundColor: "#FFFFFF",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  checkboxBoxOn: { borderColor: colors.primary, backgroundColor: colors.primary },
+  pastCheckTitle: { fontSize: fontSize(13), fontFamily: fonts.semiBold, color: "#0F172A" },
+  pastCheckSub: { fontSize: fontSize(11), fontFamily: fonts.regular, color: "#64748B", marginTop: 1 },
 });

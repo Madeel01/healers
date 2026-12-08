@@ -33,6 +33,7 @@ import PackagePickerModal from "./components/PackagePickerModal";
 import { sendInvoiceBroadcast } from "../../utils/invoiceBroadcast";
 
 const DURATIONS = [30, 45, 60, 90, 120];
+const SLOT_GAPS = [15, 30, 45, 60];
 
 const label = (s) => formatTo12Hour(`${s.startTime}-${s.endTime}`);
 const prettyFull = (k) => {
@@ -76,6 +77,9 @@ export default function ChildCustomAppointmentScreen({ navigation, route }) {
   const [preparedInvoice, setPreparedInvoice] = useState(null);
   const [editedPrice, setEditedPrice] = useState("");
   const [editingPrice, setEditingPrice] = useState(false);
+
+  const [slotGap, setSlotGap] = useState(60);
+  const [allowPast, setAllowPast] = useState(false);
 
   useEffect(() => {
     let alive = true;
@@ -151,6 +155,16 @@ export default function ChildCustomAppointmentScreen({ navigation, route }) {
     setPlan(null);
     setReview(null);
   };
+  const pickSlotGap = (g) => {
+    setSlotGap(g);
+    setPlan(null);
+    setReview(null);
+  };
+  const toggleAllowPast = () => {
+    setAllowPast((prev) => !prev);
+    setPlan(null);
+    setReview(null);
+  };
   const changeTherapist = () => {
     setSelectedTherapist(null);
     setTherapistId(null);
@@ -172,6 +186,7 @@ export default function ChildCustomAppointmentScreen({ navigation, route }) {
         therapistId,
         sessionMinutes: minutes,
         sessions,
+        allowPast,
       });
       if (!res?.success)
         return Alert.alert(
@@ -399,6 +414,7 @@ export default function ChildCustomAppointmentScreen({ navigation, route }) {
         mode: plan?.mode || "weekly",
         sessionMinutes: minutes,
         sessions,
+        allowPast,
         ...(feeType ? { feeType } : {}),
         ...(feeType === "per-month" &&
           activePackage && { packageId: activePackage._id }),
@@ -594,13 +610,52 @@ export default function ChildCustomAppointmentScreen({ navigation, route }) {
             </TouchableOpacity>
           ))}
         </ScrollView>
+          
+        <Text style={styles.label}>Slot time gap (before searching slots)</Text>
+        <Text style={[styles.hint, { marginBottom: 8 }]}>
+          Controls slot start interval (e.g. 15 min shows 1:00-2:00, 1:15-2:15, 1:30-2:30, 1:45-2:45).
+        </Text>
+        <View style={styles.gapRow}>
+          {SLOT_GAPS.map((g) => (
+            <TouchableOpacity
+              key={g}
+              style={[styles.gapBtn, slotGap === g && styles.durBtnOn]}
+              onPress={() => pickSlotGap(g)}
+              activeOpacity={0.8}
+            >
+              <Text style={[styles.durText, slotGap === g && styles.durTextOn]}>
+                {g} min
+              </Text>
+            </TouchableOpacity>
+          ))}
+        </View>
+
+        {/* Allow Past / Old Appointments Checkbox */}
+        <TouchableOpacity
+          style={styles.pastCheckRow}
+          onPress={toggleAllowPast}
+          activeOpacity={0.8}
+        >
+          <View style={[styles.checkboxBox, allowPast && styles.checkboxBoxOn]}>
+            {allowPast && <Feather name="check" size={14} color="#FFFFFF" />}
+          </View>
+          <View style={{ flex: 1 }}>
+            <Text style={styles.pastCheckTitle}>Allow past / old appointments</Text>
+            <Text style={styles.pastCheckSub}>
+              Check this box to select previous dates and create old appointments.
+            </Text>
+          </View>
+        </TouchableOpacity>
 
         {!!therapistId && (
           <CustomSlotPicker
-            key={`${therapistId}|${minutes}`}
+            key={`${therapistId}|${minutes}|${slotGap}|${allowPast}`}
             childId={childId}
             therapistId={therapistId}
             minutes={minutes}
+            slotGap={slotGap}
+            allowPast={allowPast}
+            onSlotGapChange={pickSlotGap}
             onChange={handlePlan}
           />
         )}
@@ -1350,5 +1405,56 @@ const styles = StyleSheet.create({
     fontSize: fontSize(12),
     fontFamily: fonts.medium,
     color: "#92400E",
+  },
+    gapRow: {
+    flexDirection: "row",
+    gap: 8,
+    marginBottom: 4,
+  },
+  gapBtn: {
+    flex: 1,
+    paddingVertical: 10,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: "#CBD5E1",
+    backgroundColor: "#FFFFFF",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  pastCheckRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 12,
+    marginTop: 14,
+    padding: 12,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: "#E2E8F0",
+    backgroundColor: "#F8FAFC",
+  },
+  checkboxBox: {
+    width: 22,
+    height: 22,
+    borderRadius: 6,
+    borderWidth: 2,
+    borderColor: "#94A3B8",
+    backgroundColor: "#FFFFFF",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  checkboxBoxOn: {
+    borderColor: colors.primary,
+    backgroundColor: colors.primary,
+  },
+  pastCheckTitle: {
+    fontSize: fontSize(13),
+    fontFamily: fonts.semiBold,
+    color: "#0F172A",
+  },
+  pastCheckSub: {
+    fontSize: fontSize(11),
+    fontFamily: fonts.regular,
+    color: "#64748B",
+    marginTop: 2,
   },
 });
