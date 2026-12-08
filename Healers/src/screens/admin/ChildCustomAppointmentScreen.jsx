@@ -188,6 +188,31 @@ export default function ChildCustomAppointmentScreen({ navigation, route }) {
       setBusy(false);
     }
   };
+  const firstSessionMonth = useMemo(() => {
+    if (!sessions.length) return null;
+    const earliest = [...sessions]
+      .map((s) => s.date)
+      .filter(Boolean)
+      .sort()[0];
+    return earliest ? earliest.slice(0, 7) : null;
+  }, [sessions]);
+  useEffect(() => {
+    if (!therapistId) {
+      setFeeInfo(null);
+      return;
+    }
+    // console.log(childId,"therapistId",therapistId,firstSessionMonth);
+    let alive = true;
+    getSessionFeeInfo(childId, therapistId, firstSessionMonth)
+      .then((res) => {
+        if (alive && res?.success) setFeeInfo(res.data);
+      })
+      .catch(() => {});
+    
+    return () => {
+      alive = false;
+    };
+  }, [childId, therapistId, firstSessionMonth]);
   const perSessionFee = useMemo(() => {
     if (!feeInfo) return null;
     const mine = feeInfo.therapistFees?.[String(minutes)];
@@ -220,32 +245,11 @@ export default function ChildCustomAppointmentScreen({ navigation, route }) {
       </View>
     );
   };
-  const firstSessionMonth = useMemo(() => {
-    if (!sessions.length) return null;
-    const earliest = [...sessions]
-      .map((s) => s.date)
-      .filter(Boolean)
-      .sort()[0];
-    return earliest ? earliest.slice(0, 7) : null;
-  }, [sessions]);
+  
 
   const isSingleDay = plan?.mode === "single";
-  useEffect(() => {
-    if (!therapistId) {
-      setFeeInfo(null);
-      return;
-    }
-    let alive = true;
-    getSessionFeeInfo(childId, therapistId, firstSessionMonth)
-      .then((res) => {
-        if (alive && res?.success) setFeeInfo(res.data);
-      })
-      .catch(() => {});
-    return () => {
-      alive = false;
-    };
-  }, [childId, therapistId, firstSessionMonth]);
-
+  
+  
   useEffect(() => {
     if (route.params?.preparedMonthlyInvoice) {
       setPreparedInvoice(route.params.preparedMonthlyInvoice);
@@ -752,19 +756,40 @@ export default function ChildCustomAppointmentScreen({ navigation, route }) {
 
 
                     {/* Rule 4: Generate Monthly Invoice -> CreateNewInvoice -> Preview via Eye button */}
+                                        {/* Rule 4: Clear instruction + Generate Monthly Invoice button */}
                     {!preparedInvoice ? (
-                      <TouchableOpacity
-                        style={[
-                          styles.secondaryBtn,
-                          { height: 42, marginTop: 12 },
-                        ]}
-                        onPress={openCreateMonthlyInvoice}
-                        activeOpacity={0.8}
-                      >
-                        <Text style={[styles.secondaryText, { fontSize: 13 }]}>
-                          Generate Monthly Invoice ({firstSessionMonth})
-                        </Text>
-                      </TouchableOpacity>
+                      <View style={styles.invoicePromptBox}>
+                        <View style={styles.invoicePromptHeader}>
+                          <Feather
+                            name="info"
+                            size={15}
+                            color="#B45309"
+                          />
+                          <Text style={styles.invoicePromptText}>
+                            Action required: Tap{" "}
+                            <Text style={{ fontFamily: fonts.bold }}>
+                              Generate Monthly Invoice
+                            </Text>{" "}
+                            below to prepare the {firstSessionMonth} invoice before
+                            you can review and save this schedule.
+                          </Text>
+                        </View>
+
+                        <TouchableOpacity
+                          style={styles.generateInvoiceBtn}
+                          onPress={openCreateMonthlyInvoice}
+                          activeOpacity={0.85}
+                        >
+                          <Feather
+                            name="file-plus"
+                            size={16}
+                            color="#FFFFFF"
+                          />
+                          <Text style={styles.generateInvoiceBtnText}>
+                            Generate Monthly Invoice ({firstSessionMonth})
+                          </Text>
+                        </TouchableOpacity>
+                      </View>
                     ) : (
                       <View
                         style={[
@@ -867,7 +892,18 @@ export default function ChildCustomAppointmentScreen({ navigation, route }) {
               : `No conflicts. ${review.total} session(s) are ready to save.`}
           </Text>
         )}
-
+        {!review && sessions.length > 0 && !feeReady && (
+          <View style={styles.footerHintRow}>
+            <Feather name="alert-circle" size={14} color="#B45309" />
+            <Text style={styles.footerHintText}>
+              {feeType === "per-month" && !activePackage
+                ? "Select a monthly package above to continue."
+                : feeType === "per-month" && activePackage && !preparedInvoice
+                ? `Tap "Generate Monthly Invoice (${firstSessionMonth})" above to enable Review.`
+                : "Select a fee type above to continue."}
+            </Text>
+          </View>
+        )}
         {!review ? (
           <TouchableOpacity
             style={[
@@ -1261,5 +1297,58 @@ const styles = StyleSheet.create({
     fontSize: fontSize(13),
     fontFamily: fonts.semiBold,
     color: "#B91C1C",
+  },
+    invoicePromptBox: {
+    marginTop: 12,
+    padding: wp(12),
+    borderRadius: wp(12),
+    backgroundColor: "#FFFBEB",
+    borderWidth: 1,
+    borderColor: "#FDE68A",
+  },
+  invoicePromptHeader: {
+    flexDirection: "row",
+    alignItems: "flex-start",
+    gap: 8,
+    marginBottom: 10,
+  },
+  invoicePromptText: {
+    flex: 1,
+    fontSize: fontSize(12),
+    fontFamily: fonts.regular,
+    color: "#92400E",
+    lineHeight: 18,
+  },
+  generateInvoiceBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 8,
+    height: 44,
+    borderRadius: 10,
+    backgroundColor: colors.primary,
+  },
+  generateInvoiceBtnText: {
+    fontSize: fontSize(13),
+    fontFamily: fonts.semiBold,
+    color: "#FFFFFF",
+  },
+  footerHintRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    marginBottom: 8,
+    backgroundColor: "#FFFBEB",
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: "#FDE68A",
+  },
+  footerHintText: {
+    flex: 1,
+    fontSize: fontSize(12),
+    fontFamily: fonts.medium,
+    color: "#92400E",
   },
 });

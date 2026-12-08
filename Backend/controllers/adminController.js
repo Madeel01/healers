@@ -277,7 +277,17 @@ const getDayName = (date) => {
   const names = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
   return names[date.getDay()];
 };
-
+const getClinicDetails = async () => {
+  const s = await SystemSetting.findOne()
+    .select("clinicName address phone email")
+    .lean();
+  return {
+    name: s?.clinicName || "HEALERS INSTITUTION",
+    address: s?.address || "",
+    phone: s?.phone || "",
+    email: s?.email || "",
+  };
+};
 const timeToMinutes = (time) => {
   const [h, m] = time.split(":").map(Number);
   return h * 60 + m;

@@ -222,6 +222,7 @@ exports.createInvoice = async (req, res) => {
       notes = "",
       termsAndConditions = "",
       status = "Pending",
+      isCustomPrice = false,
     } = req.body;
 
     if (!childId) {
@@ -238,15 +239,23 @@ exports.createInvoice = async (req, res) => {
       });
     }
 
-    const invalidItem = items.find((item) => {
+    const normalizedInputItems = items.map((item) => ({
+      ...item,
+      packageId: isCustomPrice ? null : item.packageId || null,
+      serviceName:
+        String(item.serviceName || "").trim() ||
+        (isCustomPrice ? "Monthly Custom Fee" : ""),
+    }));
+
+    const invalidItem = normalizedInputItems.find((item) => {
       const rate = Number(item.rate);
       const quantity = Number(item.quantity ?? 1);
       const discount = Number(item.discount ?? 0);
 
       return (
-        !item.serviceName?.trim()
+        !item.serviceName
         || !Number.isFinite(rate)
-        || rate < 0
+        || rate <= 0
         || !Number.isFinite(quantity)
         || quantity <= 0
         || !Number.isFinite(discount)
@@ -258,7 +267,7 @@ exports.createInvoice = async (req, res) => {
     if (invalidItem) {
       return res.status(400).json({
         success: false,
-        message: "Each item requires a service name, valid quantity, rate and discount.",
+        message: "Each item requires a valid price (greater than 0), quantity, and discount.",
       });
     }
 
@@ -288,8 +297,8 @@ exports.createInvoice = async (req, res) => {
       });
     }
 
-        const calculated = calculateInvoice({
-      items,
+    const calculated = calculateInvoice({
+      items: normalizedInputItems,
       discountType,
       discountValue,
       taxPercentage,
@@ -357,9 +366,9 @@ exports.createInvoice = async (req, res) => {
         createdInvoice = inv;
 
         // Requirement 2: Restore packageId to all per-month sessions where it was cleared on cancel
-        if (monthly && targetMonth && status === "Pending") {
+        if (monthly && targetMonth && status === "Pending" && !isCustomPrice) {
           let pkgId =
-            items.find((i) => i.packageId)?.packageId || null;
+            normalizedInputItems.find((i) => i.packageId)?.packageId || null;
 
           if (!pkgId) {
             const childDoc = await User.findById(childId)
@@ -995,9 +1004,9 @@ exports.updateInvoiceStatus = async (req, res) => {
       }
       await existing.save({ session: dbSession });
       updatedInvoice = existing;
-
+      const hasLinkedPackage = (existing.items || []).some((it) => Boolean(it.packageId));
       // Remove packageId ONLY on that child's per-month sessions in that month
-      if (monthly && targetMonth) {
+      if (monthly && targetMonth && hasLinkedPackage) {
         const [year, month] = targetMonth.split("-").map(Number);
         const childObjId = new mongoose.Types.ObjectId(existing.childId);
 

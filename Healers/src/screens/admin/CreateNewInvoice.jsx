@@ -14,6 +14,7 @@ import {
   ScrollView,
   StyleSheet,
   Text,
+  Modal,
   TextInput,
   TouchableOpacity,
   View,
@@ -40,27 +41,47 @@ import {
 
 const CHILD_LIMIT = 5;
 
-const getTodayDate = () => {
+const getStartOfToday = () => {
   const date = new Date();
+  date.setHours(0, 0, 0, 0);
+  return date;
+};
+
+const formatDate = (date) => {
   const year = date.getFullYear();
   const month = String(date.getMonth() + 1).padStart(2, "0");
   const day = String(date.getDate()).padStart(2, "0");
   return `${year}-${month}-${day}`;
 };
 
+// Display format: DD-MM-YYYY
+const formatDisplayDate = (dateString) => {
+  if (!dateString || typeof dateString !== "string") return "";
+  const parts = dateString.split("-");
+  if (parts.length !== 3) return dateString;
+  const [year, month, day] = parts;
+  return `${day}-${month}-${year}`;
+};
+
+const parseDate = (dateString) => {
+  if (!dateString || typeof dateString !== "string") return getStartOfToday();
+  const [year, month, day] = dateString.split("-").map(Number);
+  if (!year || !month || !day) return getStartOfToday();
+  const d = new Date(year, month - 1, day);
+  d.setHours(0, 0, 0, 0);
+  return d;
+};
+
+const getTodayDate = () => formatDate(getStartOfToday());
+
 const getDefaultDueDate = () => {
-  const date = new Date();
+  const date = getStartOfToday();
   date.setDate(date.getDate() + 7);
-  const year = date.getFullYear();
-  const month = String(date.getMonth() + 1).padStart(2, "0");
-  const day = String(date.getDate()).padStart(2, "0");
-  return `${year}-${month}-${day}`;
+  return formatDate(date);
 };
 
 const getInitials = (name = "") => {
-  if (!name) {
-    return "C";
-  }
+  if (!name) return "C";
   return name
     .trim()
     .split(/\s+/)
@@ -71,44 +92,27 @@ const getInitials = (name = "") => {
 };
 
 const formatMoney = (value) =>
-  Number(value || 0).toLocaleString(
-    "en-PK",
-    {
-      minimumFractionDigits: 2,
-      maximumFractionDigits: 2,
-    },
-  );
+  Number(value || 0).toLocaleString("en-PK", {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
 
 const formatPackageType = (type = "") => {
-  if (!type) {
-    return "";
-  }
-
-  return type.replace(/-/g, " ").replace(/\b\w/g, (letter) => letter.toUpperCase());
+  if (!type) return "";
+  return type
+    .replace(/-/g, " ")
+    .replace(/\b\w/g, (letter) => letter.toUpperCase());
 };
 
-const createEmptyItem = () => ({
+const createEmptyItem = (childId = null) => ({
   id: Date.now().toString(),
   packageId: null,
-  package: "",
-  packageType: "",
-  sessions: "1",
-  rate: "0",
+  package: "Custom Therapy Fee",
+  packageType: "per-month",
+  packagePrice: "",
   discount: "0",
+  childID: childId,
 });
-
-const formatDate = (date) => {
-  const year = date.getFullYear();
-  const month = String(date.getMonth() + 1).padStart(2, "0");
-  const day = String(date.getDate()).padStart(2, "0");
-
-  return `${year}-${month}-${day}`;
-};
-
-const parseDate = (dateString) => {
-  const [year, month, day] = dateString.split("-").map(Number);
-  return new Date(year, month - 1, day);
-};
 
 export default function CreateNewInvoiceScreen({ navigation, route }) {
   const fromSchedule = Boolean(route?.params?.fromSchedule);
@@ -129,6 +133,7 @@ export default function CreateNewInvoiceScreen({ navigation, route }) {
   const [showInvoiceDatePicker, setShowInvoiceDatePicker] = useState(false);
   const [showDueDatePicker, setShowDueDatePicker] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [priceMode, setPriceMode] = useState("package");  
 
   const [items, setItems] = useState([
     {
@@ -141,6 +146,110 @@ export default function CreateNewInvoiceScreen({ navigation, route }) {
       childID: null,
     },
   ]);
+  const todayMinDate = getStartOfToday();
+  const parsedInvoiceDate = parseDate(invoiceDate);
+  const dueDateMinDate =
+    parsedInvoiceDate > todayMinDate ? parsedInvoiceDate : todayMinDate;
+
+  const openInvoiceDatePicker = () => {
+    setShowDueDatePicker(false);
+    setShowInvoiceDatePicker(true);
+  };
+
+  const openDueDatePicker = () => {
+    setShowInvoiceDatePicker(false);
+    setShowDueDatePicker(true);
+  };
+
+  const handleInvoiceDateChange = (event, selectedDate) => {
+    if (Platform.OS === "android") {
+      setShowInvoiceDatePicker(false);
+    }
+    if (event?.type === "dismissed" || !selectedDate) return;
+
+    const picked = new Date(selectedDate);
+    picked.setHours(0, 0, 0, 0);
+    const safePicked = picked < todayMinDate ? todayMinDate : picked;
+    const formatted = formatDate(safePicked);
+    setInvoiceDate(formatted);
+
+    // Keep Due Date >= Invoice Date
+    if (parseDate(dueDate) < safePicked) {
+      setDueDate(formatted);
+    }
+  };
+
+  const handleDueDateChange = (event, selectedDate) => {
+    if (Platform.OS === "android") {
+      setShowDueDatePicker(false);
+    }
+    if (event?.type === "dismissed" || !selectedDate) return;
+
+    const picked = new Date(selectedDate);
+    picked.setHours(0, 0, 0, 0);
+    const safePicked = picked < dueDateMinDate ? dueDateMinDate : picked;
+    setDueDate(formatDate(safePicked));
+  };
+
+  const buildPackageItem = (child) => {
+    const pkgPrice = Number(child?.package?.price) || 0;
+    const discountAmt =
+      child?.discountedPrice !== null && child?.discountedPrice !== undefined
+        ? Math.min(Math.max(Number(child.discountedPrice) || 0, 0), pkgPrice)
+        : 0;
+
+    return {
+      id: Date.now().toString(),
+      packageId: child.package._id || null,
+      packagePrice: String(pkgPrice),
+      package: child.package.name || "",
+      packageType: child.package.type || "per-month",
+      discount: String(discountAmt),
+      childID: child._id || child.id || null,
+    };
+  };
+
+  const handleSwitchPriceMode = (mode) => {
+    if (mode === "package") {
+      if (!selectedChild?.package) {
+        Alert.alert(
+          "No Package Assigned",
+          "This child does not have a package assigned. Use Custom Price instead."
+        );
+        return;
+      }
+      setPriceMode("package");
+      setItems([buildPackageItem(selectedChild)]);
+      return;
+    }
+
+    setPriceMode("custom");
+    setItems((prev) => {
+      const current = prev[0] || createEmptyItem(selectedChild?._id || null);
+      return [
+        {
+          ...current,
+          packageId: null,
+          package: current.package || "Monthly Fee",
+          packagePrice:
+            current.packagePrice !== undefined &&
+            current.packagePrice !== null &&
+            Number(current.packagePrice) > 0
+              ? String(current.packagePrice)
+              : "",
+          discount: String(current.discount || "0"),
+          packageType: "per-month",
+        },
+      ];
+    });
+  };
+
+  const updateFirstItemField = (field, value) => {
+    setItems((prev) => {
+      const current = prev[0] || createEmptyItem(selectedChild?._id || null);
+      return [{ ...current, [field]: value }];
+    });
+  };
   const searchTimerRef = useRef(null);
   const requestIdRef = useRef(0);
 
@@ -264,21 +373,34 @@ export default function CreateNewInvoiceScreen({ navigation, route }) {
       }
     };
   }, [childSearch, selectedChild, loadChildren]);
-  useEffect(() => {
+    useEffect(() => {
     if (!fromSchedule || !scheduleChild) return;
 
     setSelectedChild(scheduleChild);
 
     if (existingDraft?.payload) {
-      setInvoiceDate(existingDraft.payload.invoiceDate || getTodayDate());
-      setDueDate(existingDraft.payload.dueDate || getDefaultDueDate());
+      const draftInvDate = existingDraft.payload.invoiceDate || getTodayDate();
+      const draftDueDate = existingDraft.payload.dueDate || getDefaultDueDate();
+      setInvoiceDate(
+        parseDate(draftInvDate) < getStartOfToday() ? getTodayDate() : draftInvDate
+      );
+      setDueDate(
+        parseDate(draftDueDate) < getStartOfToday() ? getDefaultDueDate() : draftDueDate
+      );
+
       const first = existingDraft.payload.items?.[0];
       if (first) {
+        const isCustomDraft =
+          !scheduleChild.package ||
+          Number(first.rate) !== Number(scheduleChild.package.price) ||
+          first.serviceName !== scheduleChild.package.name;
+
+        setPriceMode(isCustomDraft ? "custom" : "package");
         setItems([
           {
             id: "1",
             packageId: scheduleChild.package?._id || null,
-            packagePrice: Number(first.rate) || 0,
+            packagePrice: String(Number(first.rate) || 0),
             package: first.serviceName || scheduleChild.package?.name || "",
             packageType: "per-month",
             discount: String(Number(first.discount) || 0),
@@ -290,23 +412,11 @@ export default function CreateNewInvoiceScreen({ navigation, route }) {
     }
 
     if (scheduleChild.package) {
-      const pkgPrice = Number(scheduleChild.package.price) || 0;
-      const discountAmt =
-        scheduleChild.discountedPrice !== null && scheduleChild.discountedPrice !== undefined
-          ? Math.min(Math.max(Number(scheduleChild.discountedPrice) || 0, 0), pkgPrice)
-          : 0;
-
-      setItems([
-        {
-          id: Date.now().toString(),
-          packageId: scheduleChild.package._id || null,
-          packagePrice: pkgPrice,
-          package: scheduleChild.package.name || "",
-          packageType: "per-month",
-          discount: String(discountAmt),
-          childID: scheduleChild._id,
-        },
-      ]);
+      setPriceMode("package");
+      setItems([buildPackageItem(scheduleChild)]);
+    } else {
+      setPriceMode("custom");
+      setItems([createEmptyItem(scheduleChild._id)]);
     }
   }, [fromSchedule, scheduleChild, existingDraft]);
     useEffect(() => {
@@ -364,26 +474,13 @@ export default function CreateNewInvoiceScreen({ navigation, route }) {
     setChildHasMore(false);
     setChildrenLoading(false);
     setChildrenLoadingMore(false);
-    if (child?.package) {
-      const packagePrice = Number(child.package.price) || 0;
-      const discount =
-        child.discountedPrice !== null && child.discountedPrice !== undefined
-          ? Math.min(Math.max(Number(child.discountedPrice) || 0, 0), packagePrice)
-          : 0;
 
-      setItems([
-        {
-          id: Date.now().toString(),
-          packageId: child.package._id || null,
-          packagePrice,
-          package: child.package.name || "",
-          packageType: child.package.type || "",
-          discount: String(discount),
-          childID: child._id || null,
-        },
-      ]);
+    if (child?.package) {
+      setPriceMode("package");
+      setItems([buildPackageItem(child)]);
     } else {
-      setItems([createEmptyItem()]);
+      setPriceMode("custom");
+      setItems([createEmptyItem(child?._id || child?.id || null)]);
     }
   };
 
@@ -391,6 +488,7 @@ export default function CreateNewInvoiceScreen({ navigation, route }) {
     requestIdRef.current += 1;
 
     setSelectedChild(null);
+    setPriceMode("package");
     setChildSearch("");
     setChildPage(1);
     setChildHasMore(false);
@@ -453,34 +551,32 @@ export default function CreateNewInvoiceScreen({ navigation, route }) {
       return false;
     }
 
-    for (let index = 0; index < items.length; index += 1) {
+        for (let index = 0; index < items.length; index += 1) {
       const item = items[index];
       const rate = Number(item.packagePrice);
-      const discount = Number(item.discount);
-      if (!item.package) {
-        Alert.alert(
-          "Service Required",
-          `No package is available for item ${index + 1}.`,
-        );
+      const discount = Number(item.discount || 0);
 
+      if (priceMode === "package" && !String(item.package || "").trim()) {
+        Alert.alert(
+          "Package Required",
+          "No package is assigned to this child. Switch to Custom Price to enter a price."
+        );
         return false;
       }
 
-      if (Number.isNaN(rate) || rate < 0) {
+      if (Number.isNaN(rate) || rate <= 0) {
         Alert.alert(
-          "Invalid Rate",
-          `Enter a valid rate for item ${index + 1}.`,
+          "Invalid Price",
+          "Please enter a valid price greater than 0."
         );
-
         return false;
       }
 
-      if (Number.isNaN(discount) || discount < 0) {
+      if (Number.isNaN(discount) || discount < 0 || discount > rate) {
         Alert.alert(
           "Invalid Discount",
-          `Discount must be between 0 and 100 for item ${index + 1}.`,
+          "Discount must be between 0 and the entered price."
         );
-
         return false;
       }
     }
@@ -488,46 +584,44 @@ export default function CreateNewInvoiceScreen({ navigation, route }) {
     return true;
   };
 
-  const buildInvoicePayload = (status = "Pending") => {
+    const buildInvoicePayload = (status = "Pending") => {
     const childId = selectedChild?._id || selectedChild?.id;
+    const isCustom = priceMode === "custom";
 
     return {
       childId,
       invoiceDate,
       dueDate,
+      isCustomPrice: isCustom,
       billingMonth:
         scheduleBillingMonth ||
         regenerateFromInvoice?.billingMonth ||
         invoiceDate.slice(0, 7),
-      
 
       items: items.map((item) => {
         const rate = Number(item.packagePrice) || 0;
-        const discount = Number(item.discount) || 0;
+        const discount = Math.min(Math.max(Number(item.discount) || 0, 0), rate);
         const quantity = 1;
-
-        const amount = Math.max(
-          rate * quantity - discount,
-          0,
-        );
+        const amount = Math.max(rate * quantity - discount, 0);
 
         return {
-          packageId: item.packageId || undefined,
-          serviceName: item.package,
-          description: item.packageType
+          packageId: isCustom ? null : item.packageId || null,
+          serviceName: isCustom
+            ? "Monthly Fee"
+            : String(item.package || "").trim(),
+          description: isCustom
+            ? "Monthly Fee"
+            : item.packageType
             ? formatPackageType(item.packageType)
             : "",
           quantity,
           rate,
           discount,
           amount: Number(amount.toFixed(2)),
-          durationUnit: item.packageType === "per-month"
-            ? "month"
-            : item.packageType === "per-session"
-            ? "session"
-            : item.packageType === "batch"
-            ? "batch"
-            : "custom",
+          durationUnit:
+            !isCustom && item.packageType === "per-session"
+              ? "session"
+              : "month",
         };
       }),
 
@@ -959,108 +1053,153 @@ export default function CreateNewInvoiceScreen({ navigation, route }) {
               )}
           </View>
 
-          <View style={styles.card}>
+                    <View style={styles.card}>
             <View style={styles.cardHeader}>
               <Feather
                 name="file-text"
                 size={fontSize(18)}
                 color={colors.primary}
               />
-
-              <Text style={styles.cardHeaderTitle}>
-                Billing Details
-              </Text>
+              <Text style={styles.cardHeaderTitle}>Billing Details</Text>
             </View>
 
             <View style={styles.row}>
+              {/* Invoice Date */}
               <View style={styles.halfColumn}>
-                <Text style={styles.inputLabel}>
-                  Invoice Date
-                </Text>
-
+                <Text style={styles.inputLabel}>Invoice Date</Text>
                 <TouchableOpacity
                   style={styles.dateInput}
                   activeOpacity={0.7}
-                  onPress={() => setShowInvoiceDatePicker(true)}
+                  onPress={openInvoiceDatePicker}
                 >
                   <Text style={styles.dateText}>
-                    {invoiceDate}
+                    {formatDisplayDate(invoiceDate)}
                   </Text>
-
                   <Feather
                     name="calendar"
                     size={fontSize(18)}
                     color={colors.primary}
                   />
                 </TouchableOpacity>
-
-                {showInvoiceDatePicker && (
-                  <DateTimePicker
-                    value={parseDate(invoiceDate)}
-                    mode="date"
-                    display={Platform.OS === "ios" ? "spinner" : "default"}
-                    maximumDate={new Date()}
-                    onValueChange={(event, selectedDate) => {
-                      if (Platform.OS === "android") {
-                        setShowInvoiceDatePicker(false);
-                      }
-
-                      if (event.type === "dismissed") {
-                        return;
-                      }
-
-                      if (selectedDate) {
-                        setInvoiceDate(formatDate(selectedDate));
-                      }
-                    }}
-                  />
-                )}
               </View>
 
+              {/* Due Date */}
               <View style={styles.halfColumn}>
-                <Text style={styles.inputLabel}>
-                  Due Date
-                </Text>
-
+                <Text style={styles.inputLabel}>Due Date</Text>
                 <TouchableOpacity
                   style={styles.dateInput}
                   activeOpacity={0.7}
-                  onPress={() => setShowDueDatePicker(true)}
+                  onPress={openDueDatePicker}
                 >
                   <Text style={styles.dateText}>
-                    {dueDate}
+                    {formatDisplayDate(dueDate)}
                   </Text>
-
                   <Feather
                     name="calendar"
                     size={fontSize(18)}
                     color={colors.primary}
                   />
                 </TouchableOpacity>
-
-                {showDueDatePicker && (
-                  <DateTimePicker
-                    value={parseDate(dueDate)}
-                    mode="date"
-                    display={Platform.OS === "ios" ? "spinner" : "default"}
-                    minimumDate={parseDate(invoiceDate)}
-                    onValueChange={(event, selectedDate) => {
-                      if (Platform.OS === "android") {
-                        setShowDueDatePicker(false);
-                      }
-
-                      if (event.type === "dismissed") {
-                        return;
-                      }
-
-                      if (selectedDate) {
-                        setDueDate(formatDate(selectedDate));
-                      }
-                    }}
-                  />
-                )}
               </View>
             </View>
+
+            {/* Separate Invoice Date Picker */}
+            {showInvoiceDatePicker &&
+              (Platform.OS === "ios" ? (
+                <Modal
+                  transparent
+                  animationType="slide"
+                  visible={showInvoiceDatePicker}
+                  onRequestClose={() => setShowInvoiceDatePicker(false)}
+                >
+                  <View style={styles.dateModalOverlay}>
+                    <View style={styles.dateModalSheet}>
+                      <View style={styles.dateModalHeader}>
+                        <Text style={styles.dateModalTitle}>
+                          Select Invoice Date
+                        </Text>
+                        <TouchableOpacity
+                          onPress={() => setShowInvoiceDatePicker(false)}
+                        >
+                          <Text style={styles.dateModalDone}>Done</Text>
+                        </TouchableOpacity>
+                      </View>
+                      <DateTimePicker
+                        value={
+                          parsedInvoiceDate < todayMinDate
+                            ? todayMinDate
+                            : parsedInvoiceDate
+                        }
+                        mode="date"
+                        display="spinner"
+                        minimumDate={todayMinDate}
+                        onValueChange={handleInvoiceDateChange}
+                      />
+                    </View>
+                  </View>
+                </Modal>
+              ) : (
+                <DateTimePicker
+                  value={
+                    parsedInvoiceDate < todayMinDate
+                      ? todayMinDate
+                      : parsedInvoiceDate
+                  }
+                  mode="date"
+                  display="default"
+                  minimumDate={todayMinDate}
+                  onValueChange={handleInvoiceDateChange}
+                />
+              ))}
+
+            {/* Separate Due Date Picker */}
+            {showDueDatePicker &&
+              (Platform.OS === "ios" ? (
+                <Modal
+                  transparent
+                  animationType="slide"
+                  visible={showDueDatePicker}
+                  onRequestClose={() => setShowDueDatePicker(false)}
+                >
+                  <View style={styles.dateModalOverlay}>
+                    <View style={styles.dateModalSheet}>
+                      <View style={styles.dateModalHeader}>
+                        <Text style={styles.dateModalTitle}>
+                          Select Due Date
+                        </Text>
+                        <TouchableOpacity
+                          onPress={() => setShowDueDatePicker(false)}
+                        >
+                          <Text style={styles.dateModalDone}>Done</Text>
+                        </TouchableOpacity>
+                      </View>
+                      <DateTimePicker
+                        value={
+                          parseDate(dueDate) < dueDateMinDate
+                            ? dueDateMinDate
+                            : parseDate(dueDate)
+                        }
+                        mode="date"
+                        display="spinner"
+                        minimumDate={dueDateMinDate}
+                        onValueChange={handleDueDateChange}
+                      />
+                    </View>
+                  </View>
+                </Modal>
+              ) : (
+                <DateTimePicker
+                  value={
+                    parseDate(dueDate) < dueDateMinDate
+                      ? dueDateMinDate
+                      : parseDate(dueDate)
+                  }
+                  mode="date"
+                  display="default"
+                  minimumDate={dueDateMinDate}
+                  onValueChange={handleDueDateChange}
+                />
+              ))}
           </View>
 
           <View style={styles.card}>
@@ -1070,92 +1209,193 @@ export default function CreateNewInvoiceScreen({ navigation, route }) {
                 size={fontSize(18)}
                 color={colors.primary}
               />
-
-              <Text style={styles.cardHeaderTitle}>
-                Services & Items
-              </Text>
+              <Text style={styles.cardHeaderTitle}>Services &amp; Items</Text>
             </View>
 
-            {items.map((item, index) => {
-              const itemBase = (Number(item.sessions) || 0) * (Number(item.rate) || 0);
-              const itemDiscount = Math.min(Math.max(Number(item.discount) || 0, 0), 100);
-              const itemTotal = itemBase * (1 - itemDiscount / 100);
+            {/* Package Price vs Custom Price Toggle */}
+            {selectedChild && (
+              <View style={styles.priceModeRow}>
+                <TouchableOpacity
+                  style={[
+                    styles.priceModeBtn,
+                    priceMode === "package" && styles.priceModeBtnActive,
+                    !selectedChild?.package && styles.priceModeBtnDisabled,
+                  ]}
+                  activeOpacity={0.8}
+                  disabled={!selectedChild?.package}
+                  onPress={() => handleSwitchPriceMode("package")}
+                >
+                  <Feather
+                    name="package"
+                    size={fontSize(14)}
+                    color={
+                      priceMode === "package"
+                        ? "#FFFFFF"
+                        : !selectedChild?.package
+                        ? "#94A3B8"
+                        : colors.primary
+                    }
+                  />
+                  <Text
+                    style={[
+                      styles.priceModeText,
+                      priceMode === "package" && styles.priceModeTextActive,
+                      !selectedChild?.package && { color: "#94A3B8" },
+                    ]}
+                  >
+                    Package Price
+                  </Text>
+                </TouchableOpacity>
+
+                <TouchableOpacity
+                  style={[
+                    styles.priceModeBtn,
+                    priceMode === "custom" && styles.priceModeBtnActive,
+                  ]}
+                  activeOpacity={0.8}
+                  onPress={() => handleSwitchPriceMode("custom")}
+                >
+                  <Feather
+                    name="edit-3"
+                    size={fontSize(14)}
+                    color={priceMode === "custom" ? "#FFFFFF" : colors.primary}
+                  />
+                  <Text
+                    style={[
+                      styles.priceModeText,
+                      priceMode === "custom" && styles.priceModeTextActive,
+                    ]}
+                  >
+                    Custom Price
+                  </Text>
+                </TouchableOpacity>
+              </View>
+            )}
+
+            {items.map((item) => {
+              const rateVal = Number(item.packagePrice) || 0;
+              const discVal = Math.min(
+                Math.max(Number(item.discount) || 0, 0),
+                rateVal
+              );
 
               return (
-                <View
-                  key={item.id}
-                  style={styles.itemBox}
-                >
-                  <Text style={styles.itemNumber}>
-                    Item {index + 1}
-                  </Text>
-
-                  <Text style={styles.inputLabel}>
-                    Service Package
-                  </Text>
-
-                  <View style={styles.packageDisplay}>
-                    <View style={styles.packageIcon}>
-                      <Feather
-                        name="package"
-                        size={fontSize(17)}
-                        color="#0369A1"
-                      />
-                    </View>
-
-                    <View style={styles.packageDisplayInfo}>
-                      <Text
-                        style={[
-                          styles.packageName,
-                          !item.package
-                          && styles.packageEmpty,
-                        ]}
-                        numberOfLines={1}
-                      >
-                        {item.package || "No package assigned"}
-                      </Text>
-
-                      {!!item.packageType && (
-                        <Text style={styles.packageType}>
-                          {formatPackageType(item.packageType)}
-                        </Text>
-                      )}
-                    </View>
-                  </View>
-
-                  {selectedChild?.package && item.packageId === selectedChild.package._id && (
-                    <View style={styles.priceInfoBox}>
-                      <View style={styles.priceInfoRow}>
-                        <Text style={styles.priceInfoLabel}>
-                          Package Price
-                        </Text>
-
-                        <Text style={styles.priceInfoValue}>
-                          PKR {formatMoney(selectedChild.package.price)}
-                        </Text>
+                <View key={item.id} style={styles.itemBox}>
+                  {priceMode === "package" ? (
+                    <>
+                      <View style={styles.itemHeaderRow}>
+                        <Text style={styles.inputLabel}>Service Package</Text>
+                        {selectedChild && (
+                          <TouchableOpacity
+                            style={styles.inlineEditChip}
+                            onPress={() => handleSwitchPriceMode("custom")}
+                          >
+                            <Feather
+                              name="edit-2"
+                              size={fontSize(12)}
+                              color={colors.primary}
+                            />
+                            <Text style={styles.inlineEditChipText}>
+                              Edit Price
+                            </Text>
+                          </TouchableOpacity>
+                        )}
                       </View>
 
-                      {Number(item.discount || 0) > 0 && (
-                        <View style={styles.priceInfoRow}>
-                          <Text style={styles.discountPriceLabel}>
-                            Child Discount
+                      <View style={styles.packageDisplay}>
+                        <View style={styles.packageIcon}>
+                          <Feather
+                            name="package"
+                            size={fontSize(17)}
+                            color="#0369A1"
+                          />
+                        </View>
+                        <View style={styles.packageDisplayInfo}>
+                          <Text
+                            style={[
+                              styles.packageName,
+                              !item.package && styles.packageEmpty,
+                            ]}
+                            numberOfLines={1}
+                          >
+                            {item.package || "No package assigned"}
                           </Text>
+                          {!!item.packageType && (
+                            <Text style={styles.packageType}>
+                              {formatPackageType(item.packageType)}
+                            </Text>
+                          )}
+                        </View>
+                      </View>
 
-                          <Text style={styles.discountPriceValue}>
-                            - PKR {formatMoney(item.discount)}
-                          </Text>
+                      {selectedChild?.package && (
+                        <View style={styles.priceInfoBox}>
+                          <View style={styles.priceInfoRow}>
+                            <Text style={styles.priceInfoLabel}>
+                              Package Price
+                            </Text>
+                            <Text style={styles.priceInfoValue}>
+                              PKR {formatMoney(rateVal)}
+                            </Text>
+                          </View>
+
+                          {discVal > 0 && (
+                            <View style={styles.priceInfoRow}>
+                              <Text style={styles.discountPriceLabel}>
+                                Child Discount
+                              </Text>
+                              <Text style={styles.discountPriceValue}>
+                                - PKR {formatMoney(discVal)}
+                              </Text>
+                            </View>
+                          )}
                         </View>
                       )}
+                    </>
+                  ) : (
+                    <View style={styles.row}>
+                      <View style={styles.halfColumn}>
+                        <Text style={styles.inputLabel}>
+                          Custom Price
+                        </Text>
+                        <TextInput
+                          style={styles.textInput}
+                          keyboardType="numeric"
+                          value={String(item.packagePrice ?? "")}
+                          onChangeText={(text) =>
+                            updateFirstItemField(
+                              "packagePrice",
+                              text.replace(/[^0-9.]/g, "")
+                            )
+                          }
+                          placeholder="e.g. 15000"
+                          placeholderTextColor="#94A3B8"
+                        />
+                      </View>
+
+                      <View style={styles.halfColumn}>
+                        <Text style={styles.inputLabel}>Discount</Text>
+                        <TextInput
+                          style={styles.textInput}
+                          keyboardType="numeric"
+                          value={String(item.discount ?? "0")}
+                          onChangeText={(text) =>
+                            updateFirstItemField(
+                              "discount",
+                              text.replace(/[^0-9.]/g, "")
+                            )
+                          }
+                          placeholder="0"
+                          placeholderTextColor="#94A3B8"
+                        />
+                      </View>
                     </View>
                   )}
 
                   <View style={styles.summaryDivider} />
 
                   <View style={styles.summaryTotalRow}>
-                    <Text style={styles.totalLabel}>
-                      Total Amount
-                    </Text>
-
+                    <Text style={styles.totalLabel}>Total Amount</Text>
                     <Text style={styles.totalValue}>
                       PKR {formatMoney(totalAmount)}
                     </Text>
@@ -1742,5 +1982,88 @@ const styles = StyleSheet.create({
 
   disabledButton: {
     opacity: 0.6,
+  },
+    priceModeRow: {
+    flexDirection: "row",
+    gap: 10,
+    marginBottom: hp(12),
+  },
+  priceModeBtn: {
+    flex: 1,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 6,
+    height: hp(42),
+    borderRadius: wp(10),
+    borderWidth: 1,
+    borderColor: "#CBD5E1",
+    backgroundColor: "#F8FAFC",
+  },
+  priceModeBtnActive: {
+    backgroundColor: colors.primary,
+    borderColor: colors.primary,
+  },
+  priceModeBtnDisabled: {
+    backgroundColor: "#F1F5F9",
+    borderColor: "#E2E8F0",
+  },
+  priceModeText: {
+    fontSize: fontSize(12),
+    fontFamily: fonts.semiBold,
+    color: colors.primary,
+  },
+  priceModeTextActive: {
+    color: "#FFFFFF",
+  },
+  itemHeaderRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    marginBottom: hp(6),
+  },
+  inlineEditChip: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    paddingHorizontal: wp(10),
+    paddingVertical: hp(4),
+    borderRadius: wp(16),
+    backgroundColor: "#E0F2FE",
+  },
+  inlineEditChipText: {
+    fontSize: fontSize(11),
+    fontFamily: fonts.semiBold,
+    color: colors.primary,
+  },
+  dateModalOverlay: {
+    flex: 1,
+    backgroundColor: "rgba(15, 23, 42, 0.45)",
+    justifyContent: "flex-end",
+  },
+  dateModalSheet: {
+    backgroundColor: "#FFFFFF",
+    borderTopLeftRadius: 20,
+    borderTopRightRadius: 20,
+    paddingBottom: hp(24),
+  },
+  dateModalHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    paddingHorizontal: wp(18),
+    paddingVertical: hp(14),
+    borderBottomWidth: 1,
+    borderBottomColor: "#E2E8F0",
+  },
+  dateModalTitle: {
+    fontSize: fontSize(15),
+    fontFamily: fonts.semiBold,
+    color: "#0F172A",
+  },
+  dateModalDone: {
+    fontSize: fontSize(15),
+    fontFamily: fonts.semiBold,
+    color: colors.primary,
   },
 });
