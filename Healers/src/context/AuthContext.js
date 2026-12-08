@@ -8,14 +8,20 @@ import React, {
 
 import { jwtDecode } from 'jwt-decode';
 import {
-  Alert,
   AppState,
+  StyleSheet,
+  Text,
+  View,
 } from 'react-native';
 
+import { Ionicons } from '@expo/vector-icons';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import NetInfo from '@react-native-community/netinfo';
 
-import { getMyPermissionsApi, updateOnlineStatusApi } from '../api/authApi';
+import {
+  getMyPermissionsApi,
+  updateOnlineStatusApi,
+} from '../api/authApi';
 import {
   removePushTokenApi,
   savePushTokenApi,
@@ -61,8 +67,7 @@ const formatRemainingTime = (milliseconds) => {
     + `${String(seconds).padStart(2, "0")}`
   );
 };
-const sameKeys = (a = [], b = []) =>
-  JSON.stringify([...a].sort()) === JSON.stringify([...b].sort());
+const sameKeys = (a = [], b = []) => JSON.stringify([...a].sort()) === JSON.stringify([...b].sort());
 export const AuthProvider = ({ children }) => {
   const [token, setToken] = useState(null);
   const [user, setUser] = useState(null);
@@ -70,7 +75,7 @@ export const AuthProvider = ({ children }) => {
 
   const [adminSession, setAdminSession] = useState(null);
   const [isImpersonating, setIsImpersonating] = useState(false);
-
+  const [isOffline, setIsOffline] = useState(false);
   const appState = useRef(AppState.currentState);
   const tokenRef = useRef(null);
   const userRef = useRef(null);
@@ -123,7 +128,7 @@ export const AuthProvider = ({ children }) => {
     },
     [],
   );
-  
+
   const logout = useCallback(
     async (expectedToken) => {
       const currentToken = tokenRef.current;
@@ -644,48 +649,75 @@ export const AuthProvider = ({ children }) => {
   ]);
 
   // Network connection monitoring.
+
   useEffect(() => {
-    if (!token) {
-      internetAlertShownRef.current = false;
-      return;
-    }
+    let wasOffline = false;
 
-    const unsubscribe = NetInfo.addEventListener(
-      (state) => {
-        const isOffline = state.isConnected === false
-          || state.isInternetReachable === false;
+    const unsubscribe = NetInfo.addEventListener((state) => {
+      const offline = state.isConnected === false || state.isInternetReachable === false;
 
+      setIsOffline(offline);
+
+      // Just reconnected: re-sync online status with the server.
+      if (wasOffline && !offline) {
+        const currentToken = tokenRef.current;
         if (
-          isOffline
-          && !internetAlertShownRef.current
+          currentToken
+          && AppState.currentState === "active"
+          && !isImpersonationToken(currentToken)
         ) {
-          internetAlertShownRef.current = true;
-
-          Alert.alert(
-            "No Internet Connection",
-            "Your internet connection has been lost. You will be logged out.",
-            [
-              {
-                text: "OK",
-                onPress: async () => {
-                  await logout(token);
-                },
-              },
-            ],
-            { cancelable: false },
-          );
+          updateOnlineStatus(true, currentToken);
         }
+      }
 
-        if (!isOffline) {
-          internetAlertShownRef.current = false;
-        }
-      },
-    );
+      wasOffline = offline;
+    });
 
-    return () => {
-      unsubscribe();
-    };
-  }, [token, logout]);
+    return () => unsubscribe();
+  }, [updateOnlineStatus]);
+
+  // useEffect(() => {
+  //   if (!token) {
+  //     internetAlertShownRef.current = false;
+  //     return;
+  //   }
+
+  //   const unsubscribe = NetInfo.addEventListener(
+  //     (state) => {
+  //       const isOffline = state.isConnected === false
+  //         || state.isInternetReachable === false;
+
+  //       if (
+  //         isOffline
+  //         && !internetAlertShownRef.current
+  //       ) {
+  //         internetAlertShownRef.current = true;
+
+  //         Alert.alert(
+  //           "No Internet Connection",
+  //           "Your internet connection has been lost. You will be logged out.",
+  //           [
+  //             {
+  //               text: "OK",
+  //               onPress: async () => {
+  //                 await logout(token);
+  //               },
+  //             },
+  //           ],
+  //           { cancelable: false },
+  //         );
+  //       }
+
+  //       if (!isOffline) {
+  //         internetAlertShownRef.current = false;
+  //       }
+  //     },
+  //   );
+
+  //   return () => {
+  //     unsubscribe();
+  //   };
+  // }, [token, logout]);
 
   // Firebase push notifications.
   useEffect(() => {
@@ -781,12 +813,11 @@ export const AuthProvider = ({ children }) => {
         user,
         userRole: user?.role || null,
         isLoading,
-
         login,
         logout,
         switchUser,
         updateUser,
-
+        isOffline,
         loginAsUser,
         returnToAdmin,
         isImpersonating,
@@ -795,6 +826,30 @@ export const AuthProvider = ({ children }) => {
       }}
     >
       {children}
+      {isOffline && (
+        <View style={styles.offlineBadge} pointerEvents="none">
+          <Ionicons name="cloud-offline-outline" size={18} color="#fff" />
+          <Text style={styles.offlineText}>No internet connection</Text>
+        </View>
+      )}
     </AuthContext.Provider>
   );
 };
+
+const styles = StyleSheet.create({
+  offlineBadge: {
+    position: "absolute",
+    top: 100,
+    alignSelf: "center",
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    backgroundColor: "#d32f2f",
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: 16,
+    zIndex: 999,
+    elevation: 10,
+  },
+  offlineText: { color: "#fff", fontSize: 13 },
+});
