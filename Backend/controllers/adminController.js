@@ -69,6 +69,19 @@ const to12 = (t) => {
   const [h, m = 0] = String(t).split(":").map(Number);
   return `${h % 12 || 12}:${String(m).padStart(2, "0")} ${h >= 12 ? "PM" : "AM"}`;
 };
+
+const getClinicDetails = async () => {
+  const s = await SystemSetting.findOne()
+    .select("clinicName address phone email")
+    .lean();
+  return {
+    name: s?.clinicName || "HEALERS INSTITUTION",
+    address: s?.address || "",
+    phone: s?.phone || "",
+    email: s?.email || "",
+  };
+};
+
 const loadTherapistLeaves = async (therapistId, from, to) => {
   const docs = await LeaveRequest.find({
     applicantId: therapistId,
