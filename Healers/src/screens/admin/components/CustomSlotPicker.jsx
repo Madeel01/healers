@@ -110,7 +110,7 @@ const LoadingRow = ({ text }) => (
 const SectionCard = ({ children, style }) => <View style={[styles.card, style]}>{children}</View>;
 
 // loads the slots of one date (already-booked ones come back flagged booked)
-function useDateSlots(childId, therapistId, minutes, date) {
+function useDateSlots(childId, therapistId, minutes, slotGap, allowPast, date) {
   const [state, setState] = useState({ slots: [], loading: false, message: "" });
 
   useEffect(() => {
@@ -120,7 +120,13 @@ function useDateSlots(childId, therapistId, minutes, date) {
     }
     let alive = true;
     setState({ slots: [], loading: true, message: "" });
-    getChildCustomSlotOptions(childId, { therapistId, date, sessionMinutes: minutes })
+    getChildCustomSlotOptions(childId, {
+      therapistId,
+      date,
+      sessionMinutes: minutes,
+      slotGap,
+      allowPast,
+    })
       .then((res) => {
         if (alive) setState({ slots: res?.data?.slots || [], loading: false, message: res?.data?.reason || "" });
       })
@@ -136,13 +142,20 @@ function useDateSlots(childId, therapistId, minutes, date) {
     return () => {
       alive = false;
     };
-  }, [childId, therapistId, minutes, date]);
+  }, [childId, therapistId, minutes, slotGap, allowPast, date]);
 
   return state;
 }
 
 /* ---------------- main picker ---------------- */
-export default function CustomSlotPicker({ childId, therapistId, minutes, onChange }) {
+export default function CustomSlotPicker({
+  childId,
+  therapistId,
+  minutes,
+  slotGap = minutes,
+  allowPast = false,
+  onChange,
+}) {
   const insets = useSafeAreaInsets();
   const today = useMemo(() => toKey(new Date()), []);
   const [mode, setMode] = useState("weekly");
@@ -169,12 +182,19 @@ export default function CustomSlotPicker({ childId, therapistId, minutes, onChan
 
   const needsWeek = mode !== "single";
 
-  useEffect(() => {
+    useEffect(() => {
     if (!needsWeek || !startDate || !endDate) return undefined;
     let alive = true;
     setWeekLoading(true);
     setWeekMsg("");
-    getChildCustomWeekOptions(childId, { therapistId, sessionMinutes: minutes, startDate, endDate })
+    getChildCustomWeekOptions(childId, {
+      therapistId,
+      sessionMinutes: minutes,
+      slotGap,
+      allowPast,
+      startDate,
+      endDate,
+    })
       .then((res) => {
         if (!alive) return;
         setWeek(res?.data || null);
@@ -194,10 +214,10 @@ export default function CustomSlotPicker({ childId, therapistId, minutes, onChan
     return () => {
       alive = false;
     };
-  }, [needsWeek, childId, therapistId, minutes, startDate, endDate]);
+  }, [needsWeek, childId, therapistId, minutes, slotGap, allowPast, startDate, endDate]);
 
-  const dateState = useDateSlots(childId, therapistId, minutes, mode === "single" ? date : null);
-  const editState = useDateSlots(childId, therapistId, minutes, mode === "flexible" ? editDate : null);
+  const dateState = useDateSlots(childId, therapistId, minutes, slotGap, allowPast, mode === "single" ? date : null);
+  const editState = useDateSlots(childId, therapistId, minutes, slotGap, allowPast, mode === "flexible" ? editDate : null);
 
   const pickStart = useCallback((k) => {
     setStartDate(k);
@@ -270,16 +290,28 @@ export default function CustomSlotPicker({ childId, therapistId, minutes, onChan
   /* ---- date picker (one picker shared by all date fields) ---- */
   const pickerConfig = useMemo(() => {
     if (picking === "start") {
-      return { value: startDate || today, min: today, max: shiftKey(today, 365) };
+      return {
+        value: startDate || today,
+        min: allowPast ? undefined : today,
+        max: shiftKey(today, 365),
+      };
     }
     if (picking === "end") {
-      return { value: endDate || startDate, min: startDate, max: shiftKey(startDate || today, MAX_RANGE_DAYS) };
+      return {
+        value: endDate || startDate,
+        min: startDate,
+        max: shiftKey(startDate || today, MAX_RANGE_DAYS),
+      };
     }
     if (picking === "single") {
-      return { value: date || today, min: today, max: shiftKey(today, 365) };
+      return {
+        value: date || today,
+        min: allowPast ? undefined : today,
+        max: shiftKey(today, 365),
+      };
     }
     return null;
-  }, [picking, startDate, endDate, date, today]);
+  }, [picking, startDate, endDate, date, today, allowPast]);
 
   const handleDate = (event, selected) => {
     if (event?.type === "dismissed") {
@@ -391,6 +423,20 @@ export default function CustomSlotPicker({ childId, therapistId, minutes, onChan
               showsVerticalScrollIndicator={false}
               keyboardShouldPersistTaps="handled"
             >
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8, marginBottom: 10 }}>
+                <View style={{ backgroundColor: "#EFF6FF", paddingHorizontal: 10, paddingVertical: 5, borderRadius: 8 }}>
+                  <Text style={{ fontSize: fontSize(11), fontFamily: fonts.semiBold, color: colors.primary }}>
+                    Duration: {minutes} min · Gap: {slotGap} min
+                  </Text>
+                </View>
+                {allowPast && (
+                  <View style={{ backgroundColor: "#FEF3C7", paddingHorizontal: 10, paddingVertical: 5, borderRadius: 8 }}>
+                    <Text style={{ fontSize: fontSize(11), fontFamily: fonts.semiBold, color: "#92400E" }}>
+                      Past dates enabled
+                    </Text>
+                  </View>
+                )}
+              </View>
               {mode === "single" ? (
                 <>
                   <View style={styles.fieldRow}>
@@ -627,6 +673,7 @@ export default function CustomSlotPicker({ childId, therapistId, minutes, onChan
               </View>
             )}
             <DateTimePicker
+              key={`${picking}-${allowPast ? "past" : "future"}`}
               value={fromKey(pickerConfig.value)}
               mode="date"
               display={Platform.OS === "ios" ? "spinner" : "default"}

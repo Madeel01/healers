@@ -40,12 +40,26 @@ const UserPermission = require("../models/UserPermission");
 const Invoice = require("../models/invoice");
 const { handlePerSessionAttendanceInvoice, hasPaidSessionInvoice } = require("../utils/sessionInvoiceService");
 const { cleanGroupIds, validateGroupIds, replaceManagerGroups } = require("../utils/managerGroups");
+
+
 const PAST_DAYS = 365;
 const POPULATE = [
   { path: "complainantId", select: "fullName role" },
   { path: "resolvedBy", select: "fullName" },
 ];
 const ROLES = ["Admin", "Therapist", "Manager","Child"];
+const SLOT_GAPS = [15, 30, 45, 60];
+const SESSION_MINUTES = [30,45, 60, 90, 120];
+const SESSION_TIMES = [30,45, 60, 90, 120];
+const DAY_MS = 86400000;
+const TIME_REGEX = /^([01]\d|2[0-3]):([0-5]\d)$/;
+const DATE_REGEX = /^\d{4}-\d{2}-\d{2}$/;
+const WORKING_DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+const JS_DAY_TO_NAME = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const LEAVE_MSG = "Therapist is on leave on this day.";
+let settingsCache = { at: 0, value: null };
+
+
 
 const normalizeName = (name) => name?.trim().replace(/\s+/g, " ").toLowerCase();
 const normalizeCnic = (v = "") => {
@@ -54,13 +68,6 @@ const normalizeCnic = (v = "") => {
     ? `${d.slice(0, 5)}-${d.slice(5, 12)}-${d.slice(12)}`
     : null;
 };
-const SESSION_MINUTES = [30,45, 60, 90, 120];
-const SESSION_TIMES = [30,45, 60, 90, 120];
-const DAY_MS = 86400000;
-const TIME_REGEX = /^([01]\d|2[0-3]):([0-5]\d)$/;
-const DATE_REGEX = /^\d{4}-\d{2}-\d{2}$/;
-const WORKING_DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
-const JS_DAY_TO_NAME = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const toMin = (t) => {
   const [h, m] = t.split(":").map(Number);
   return h * 60 + m;
@@ -101,8 +108,6 @@ const loadTherapistLeaves = async (therapistId, from, to) => {
 const onLeave = (leaves, date) =>
   leaves.some((l) => l.from <= date && date <= l.to);
 
-const LEAVE_MSG = "Therapist is on leave on this day.";
-
 const isValidDate = (s) =>
   typeof s === "string"
   && DATE_REGEX.test(s)
@@ -118,7 +123,8 @@ const describe = (r) =>
     : (r.slots || [])
       .map((s) => `${s.day} ${to12(s.startTime)}-${to12(s.endTime)}`)
       .join(", ");
-let settingsCache = { at: 0, value: null };
+
+
 const loadScheduleSettings = async () => {
   if (settingsCache.value && Date.now() - settingsCache.at < 60 * 1000) {
     return settingsCache.value;
@@ -290,17 +296,6 @@ const getDayName = (date) => {
   const names = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
   return names[date.getDay()];
 };
-const getClinicDetails = async () => {
-  const s = await SystemSetting.findOne()
-    .select("clinicName address phone email")
-    .lean();
-  return {
-    name: s?.clinicName || "HEALERS INSTITUTION",
-    address: s?.address || "",
-    phone: s?.phone || "",
-    email: s?.email || "",
-  };
-};
 const timeToMinutes = (time) => {
   const [h, m] = time.split(":").map(Number);
   return h * 60 + m;
@@ -336,14 +331,19 @@ const planRange = (batch, today) => {
 const insideClinic = (a, b, st) =>
   (st.clinicStart == null || (a >= st.clinicStart && b <= st.clinicEnd))
 
-const availableOnDate = (rules, key, a, b) => {
+const resolveSlotStep = (rawGap, minutes) => {
+  const gap = Number(rawGap);
+  return SLOT_GAPS.includes(gap) ? gap : minutes;
+};
+
+const availableOnDate = (rules, key, a, b, allowPast = false) => {
   const day = weekdayOf(key);
   return rules.some((r) => {
     if (r.type === "custom") {
       return r.date === key && toMin(r.startTime) <= a && toMin(r.endTime) >= b;
     }
     if (
-      (r.effectiveFrom && key < r.effectiveFrom)
+      (!allowPast && r.effectiveFrom && key < r.effectiveFrom)
       || (r.effectiveTo && key > r.effectiveTo)
     ) {
       return false;
@@ -354,26 +354,24 @@ const availableOnDate = (rules, key, a, b) => {
   });
 };
 
-const weeklyOptions = (rules, from, to, minutes, st) => {
+const weeklyOptions = (rules, from, to, minutes, st, step = minutes, allowPast = false) => {
   const out = {};
   WORKING_DAYS.forEach((d) => (out[d] = []));
   const seen = new Set();
-
   for (const r of rules) {
     if (r.type !== "recurring") continue;
     if (
       (r.effectiveTo && r.effectiveTo < from)
-      || (r.effectiveFrom && r.effectiveFrom > to)
+      || (!allowPast && r.effectiveFrom && r.effectiveFrom > to)
     ) {
       continue;
     }
-
     for (const s of r.slots || []) {
       if (!st.workingDays.includes(s.day)) continue;
       for (
         let a = toMin(s.startTime);
         a + minutes <= toMin(s.endTime);
-        a += minutes
+        a += step
       ) {
         const b = a + minutes;
         if (!insideClinic(a, b, st)) continue;
@@ -724,12 +722,13 @@ const computeFreeSlots = async ({
   maxDate = null,
   step = SLOT_STEP,
   includeBooked = false,
+  allowPast = false,
 }) => {
   const st = await loadScheduleSettings();
   const today = todayKey(st.tz);
 
   if (!isValidDate(date)) return { error: "A valid date is required." };
-  if (date < today) return { error: "Date cannot be in the past." };
+  if (!allowPast && date < today) return { error: "Date cannot be in the past." };
   if ((minDate && date < minDate) || (maxDate && date > maxDate)) {
     return { error: "Date must be within the batch period." };
   }
@@ -807,7 +806,7 @@ const computeFreeSlots = async ({
   }
 
   let nowMin = -1;
-  if (date === today) nowMin = clockMinutes(st.tz);
+  if (!allowPast && date === today) nowMin = clockMinutes(st.tz);
 
   const slots = [];
   const seen = new Set();
@@ -818,7 +817,7 @@ const computeFreeSlots = async ({
       if (r.date !== date) continue;
       windows = [r];
     } else {
-      if ((r.effectiveFrom && date < r.effectiveFrom) || (r.effectiveTo && date > r.effectiveTo)) {
+      if ((!allowPast && r.effectiveFrom && date < r.effectiveFrom) || (r.effectiveTo && date > r.effectiveTo)) {
         continue;
       }
       windows = (r.slots || []).filter((s) => s.day === day);
@@ -1183,10 +1182,20 @@ exports.createAdmin = async (req, res) => {
   try {
     const { fullName, email, phone, address, password, isActive, permissions } = req.body;
 
+    const requiredFields = {
+      fullName: fullName?.trim(),
+      email,
+      password,
+    };
+
+    const missingFields = Object.entries(requiredFields)
+      .filter(([_, value]) => !value)
+      .map(([field]) => field);
+
     if (!fullName?.trim() || !email || !password) {
       return res.status(400).json({
         success: false,
-        message: "Full name, email and password are required.",
+        message: `Please provide ${missingFields.join(", ")} as well.`,
       });
     }
     const cleanEmail = email.trim().toLowerCase();
@@ -1339,10 +1348,20 @@ exports.createManager = async (req, res) => {
   try {
     const { fullName, email, phone, address, password, isActive } = req.body;
 
+    const requiredFields = {
+      fullName: fullName?.trim(),
+      email,
+      password,
+    };
+
+    const missingFields = Object.entries(requiredFields)
+      .filter(([_, value]) => !value)
+      .map(([field]) => field);
+
     if (!fullName?.trim() || !email || !password) {
       return res.status(400).json({
         success: false,
-        message: "Full name, email and password are required.",
+        message: `Please provide ${missingFields.join(", ")} as well.`,
       });
     }
     const cleanEmail = email.trim().toLowerCase();
@@ -2391,13 +2410,23 @@ exports.createTherapist = async (req, res) => {
   try {
     const { name, specialty, email, phone, address, password, isActive } = req.body;
 
+    const requiredFields = {
+      name: name?.trim(),
+      email,
+      password,
+      specialty,
+    };
+
+    const missingFields = Object.entries(requiredFields)
+      .filter(([_, value]) => !value)
+      .map(([field]) => field);
+
     if (!name || !email || !password || !specialty) {
       return res.status(400).json({
         success: false,
-        message: "Name, email, specialty and password are required.",
+        message: `Please provide ${missingFields.join(", ")} as well.`,
       });
     }
-
     const normalizedEmail = email.trim().toLowerCase();
 
     const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -3272,11 +3301,22 @@ exports.createChild = async (req, res) => {
     } = req.body;
 
     const cleanEmail = typeof email === "string" ? email.trim().toLowerCase() : "";
+    const requiredFields = {
+      fullName: fullName?.trim(),
+      email: cleanEmail,
+      password,
+      fatherName,
+      fatherCnic,
+    };
+
+    const missingFields = Object.entries(requiredFields)
+      .filter(([_, value]) => !value)
+      .map(([field]) => field);
 
     if (!fullName?.trim() || !cleanEmail || !password || !fatherName || !fatherCnic) {
       return res.status(400).json({
         success: false,
-        message: "fullName, email, parent name, parent CNIC and password are required.",
+        message: `Please provide ${missingFields.join(", ")} as well.`,
       });
     }
     if (!/^\S+@\S+\.\S+$/.test(cleanEmail)) {
@@ -7724,7 +7764,9 @@ exports.getChildCustomSlotOptions = async (req, res) => {
     const { childId } = req.params;
     const { therapistId, date } = req.body;
     const minutes = Number(req.body.sessionMinutes);
-
+    const step = resolveSlotStep(req.body.slotGap, minutes);
+    const allowPast = Boolean(req.body.allowPast);
+    console.log(allowPast);
     if (!mongoose.isValidObjectId(childId)) {
       return res.status(404).json({ success: false, message: "Child not found." });
     }
@@ -7740,13 +7782,21 @@ exports.getChildCustomSlotOptions = async (req, res) => {
 
     const [child, r] = await Promise.all([
       loadChild(childId),
-      computeFreeSlots({ therapistId, childIds: [childId], date, minutes, step: minutes, includeBooked: true }),
+      computeFreeSlots({
+        therapistId,
+        childIds: [childId],
+        date,
+        minutes,
+        step,
+        allowPast,
+        includeBooked: true,
+      }),
     ]);
 
     if (!child) return res.status(404).json({ success: false, message: "Child not found." });
     if (r.error) return res.status(400).json({ success: false, message: r.error });
 
-    return res.json({ success: true, data: { slots: r.slots, reason: r.reason, onLeave: !!r.onLeave }});
+    return res.json({ success: true, data: { slots: r.slots, reason: r.reason, onLeave: !!r.onLeave } });
   } catch (error) {
     console.error("getChildCustomSlotOptions:", error);
     return res.status(500).json({ success: false, message: "Failed to load available times." });
@@ -8970,9 +9020,9 @@ const MAX_CUSTOM_SESSIONS = 400;
 const rangeLabel = (x) => `${to12(minutesToTime(x.a))}-${to12(minutesToTime(x.b))}`;
 const findHit = (list, date, a, b) => list.find((x) => x.date === date && x.a < b && a < x.b);
 
-const checkCustomRange = (startDate, endDate, today) => {
+const checkCustomRange = (startDate, endDate, today, allowPast = false) => {
   if (!isValidDate(startDate) || !isValidDate(endDate)) return "Pick a valid start and end date.";
-  if (startDate < today) return "Start date cannot be in the past.";
+  if (!allowPast && startDate < today) return "Start date cannot be in the past.";
   if (endDate < startDate) return "End date cannot be before start date.";
   if ((Date.parse(`${endDate}T00:00:00Z`) - Date.parse(`${startDate}T00:00:00Z`)) / DAY_MS > CUSTOM_MAX_RANGE_DAYS) {
     return `Date range can be at most ${CUSTOM_MAX_RANGE_DAYS} days.`;
@@ -9097,6 +9147,7 @@ const loadCustomBusy = async ({ therapistId, childId, from, to }) => {
 };
 const analyzeCustomPlan = async (childId, body) => {
   const { therapistId } = body;
+  const allowPast = Boolean(body.allowPast);
   const minutes = Number(body.sessionMinutes);
   const sessions = Array.isArray(body.sessions) ? body.sessions : [];
 
@@ -9123,7 +9174,7 @@ const analyzeCustomPlan = async (childId, body) => {
     if (toMin(s.endTime) - toMin(s.startTime) !== minutes) {
       return { status: 400, error: `Every session must be ${minutes} minutes long.` };
     }
-    if (s.date < today) return { status: 400, error: "Sessions cannot be in the past." };
+    if (!allowPast && s.date < today) return { status: 400, error: "Sessions cannot be in the past." };
 
     const key = `${s.date}|${s.startTime}`;
     if (seen.has(key)) return { status: 400, error: "The same session is selected twice." };
@@ -9170,9 +9221,9 @@ const analyzeCustomPlan = async (childId, body) => {
       reasons.push(`${therapist.fullName} is on leave on this day.`);
     } else if (!insideClinic(a, b, st)) {
       reasons.push("This time is outside clinic hours.");
-    } else if (s.date === today && a <= nowMin) {
+    } else if (!allowPast && s.date === today && a <= nowMin) {
       reasons.push("This time has already passed.");
-    } else if (!availableOnDate(rules, s.date, a, b)) {
+    } else if (!availableOnDate(rules, s.date, a, b, allowPast)) {
       reasons.push(`${therapist.fullName} is not available at this time.`);
     }
 
@@ -9195,6 +9246,8 @@ exports.getChildCustomWeekOptions = async (req, res) => {
     const { childId } = req.params;
     const { therapistId, startDate, endDate } = req.body;
     const minutes = Number(req.body.sessionMinutes);
+    const step = resolveSlotStep(req.body.slotGap, minutes);
+    const allowPast = Boolean(req.body.allowPast);
 
     if (!mongoose.isValidObjectId(childId)) {
       return res.status(404).json({ success: false, message: "Child not found." });
@@ -9213,7 +9266,7 @@ exports.getChildCustomWeekOptions = async (req, res) => {
     const today = todayKey(st.tz);
     const nowMin = clockMinutes(st.tz);
 
-    const rangeError = checkCustomRange(startDate, endDate, today);
+    const rangeError = checkCustomRange(startDate, endDate, today, allowPast);
     if (rangeError) return res.status(400).json({ success: false, message: rangeError });
 
     const [child, therapist, rules, busy, leaves] = await Promise.all([
@@ -9233,7 +9286,7 @@ exports.getChildCustomWeekOptions = async (req, res) => {
       if (st.workingDays.includes(day)) dates[day].push(d);
     }
 
-    const days = weeklyOptions(rules, startDate, endDate, minutes, st);
+    const days = weeklyOptions(rules, startDate, endDate, minutes, st, step, allowPast);
 
     for (const day of WORKING_DAYS) {
       days[day] = (days[day] || []).map((slot) => {
@@ -9243,15 +9296,15 @@ exports.getChildCustomWeekOptions = async (req, res) => {
 
         for (const date of dates[day]) {
           if (onLeave(leaves, date)) bad++;
-          else if (date === today && a <= nowMin) bad++;
-          else if (!availableOnDate(rules, date, a, b)) bad++;
+          else if (!allowPast && date === today && a <= nowMin) bad++;
+          else if (!availableOnDate(rules, date, a, b, allowPast)) bad++;
           else if (findHit(busy.therapist, date, a, b) || findHit(busy.child, date, a, b)) bad++;
         }
 
         return {
           ...slot,
           booked: dates[day].length > 0 && bad === dates[day].length,
-          conflicts: bad, 
+          conflicts: bad,
         };
       });
     }
@@ -9855,7 +9908,15 @@ exports.bulkCancelAppointments = async (req, res) => {
   }
 };
 const postponeCore = async ({
-  childId, appointmentId, date, startTime, endTime, therapistId, actorId,
+  childId,
+  appointmentId,
+  date,
+  startTime,
+  endTime,
+  therapistId,
+  actorId,
+  allowPast = false,
+  slotGap,
 }) => {
   try {
     const r = await loadCustomAppointment(childId, appointmentId);
@@ -9879,12 +9940,14 @@ const postponeCore = async ({
       return { status: 400, error: "Pick a different date or time." };
     }
 
+    const step = resolveSlotStep(slotGap, 15);
     const free = await computeFreeSlots({
       therapistId: newTherapistId,
       childIds: [childId],
       date,
       minutes,
-      step: minutes,
+      step,
+      allowPast: Boolean(allowPast),
       includeBooked: true,
     });
     if (free.error) return { status: 400, error: free.error };
@@ -10162,12 +10225,15 @@ exports.getAdminAttendance = async (req, res) => {
       attendanceType = "child",
       page = 1,
       limit = 5,
+      search = "",
+      childId,
+      therapistId,
     } = req.query;
 
     // Admin authorization
     const role = String(req.user?.role || "").toLowerCase();
-
-    if (!["admin", "superadmin"].includes(role)) {
+    
+    if (!["admin", "superadmin", "manager"].includes(role)) {
       return res.status(403).json({
         success: false,
         message: "Admin access required.",
@@ -10363,6 +10429,7 @@ exports.getAdminAttendance = async (req, res) => {
 
             profileImage: therapist?.profileImage || "",
 
+            childIds: validChildren.map(({ child }) => String(child._id)),
             childName: validChildren
               .map(({ child }) => child.fullName || child.name)
               .join(", "),
@@ -10430,71 +10497,70 @@ exports.getAdminAttendance = async (req, res) => {
       }
     }
 
+    const filterChildId =
+      childId && mongoose.isValidObjectId(childId) ? String(childId) : null;
+    const filterTherapistId =
+      therapistId && mongoose.isValidObjectId(therapistId)
+        ? String(therapistId)
+        : null;
+    const searchTerm = String(search || "").trim().toLowerCase();
+    let filteredData = data;
+    if (filterChildId) {
+      filteredData = filteredData.filter((item) =>
+        selectedType === "child"
+          ? String(item.childId) === filterChildId
+          : (item.childIds || []).includes(filterChildId)
+      );
+    }
+    if (filterTherapistId) {
+      filteredData = filteredData.filter(
+        (item) => String(item.therapistId) === filterTherapistId
+      );
+    }
+    if (searchTerm) {
+      filteredData = filteredData.filter((item) => {
+        const hay =
+          selectedType === "therapist"
+            ? `${item.therapistName || ""} ${item.childName || ""}`
+            : `${item.childName || ""} ${item.therapistName || ""}`;
+        return hay.toLowerCase().includes(searchTerm);
+      });
+    }
     // ==========================================
     // 5. SORT RECORDS
     // ==========================================
 
-    data.sort((a, b) => {
-      const timeCompare = String(a.startTime).localeCompare(
-        String(b.startTime)
-      );
-
+        filteredData.sort((a, b) => {
+      const timeCompare = String(a.startTime).localeCompare(String(b.startTime));
       if (timeCompare !== 0) return timeCompare;
-
       return String(a.childName || a.therapistName).localeCompare(
         String(b.childName || b.therapistName)
       );
     });
 
-    // ==========================================
-    // 6. SUMMARY
-    // ==========================================
-
     const summary = selectedType === "therapist"
       ? {
-          total: data.length,
-          present: data.filter(
-            (item) => item.therapistAttendance === "present"
-          ).length,
-          absent: data.filter(
-            (item) => item.therapistAttendance === "absent"
-          ).length,
-          pending: data.filter(
-            (item) => item.therapistAttendance === "pending"
-          ).length,
-          cancelled: data.filter(
-            (item) => item.therapistAttendance === "cancel"
-          ).length,
-          postponed: data.filter(
-            (item) => item.therapistAttendance === "postpond" || item.therapistAttendance === "postponed"
+          total: filteredData.length,
+          present: filteredData.filter((i) => i.therapistAttendance === "present").length,
+          absent: filteredData.filter((i) => i.therapistAttendance === "absent").length,
+          pending: filteredData.filter((i) => i.therapistAttendance === "pending").length,
+          cancelled: filteredData.filter((i) => i.therapistAttendance === "cancel").length,
+          postponed: filteredData.filter(
+            (i) => i.therapistAttendance === "postpond" || i.therapistAttendance === "postponed"
           ).length,
         }
       : {
-          total: data.length,
-          present: data.filter(
-            (item) => item.attendanceStatus === "Present"
-          ).length,
-          absent: data.filter(
-            (item) => item.attendanceStatus === "Absent"
-          ).length,
-          pending: data.filter(
-            (item) => item.attendanceStatus === "Pending"
-          ).length,
-          cancelled: data.filter((item) => item.attendanceStatus === "cancel").length,
+          total: filteredData.length,
+          present: filteredData.filter((i) => i.attendanceStatus === "Present").length,
+          absent: filteredData.filter((i) => i.attendanceStatus === "Absent").length,
+          pending: filteredData.filter((i) => i.attendanceStatus === "Pending").length,
+          cancelled: filteredData.filter((i) => i.attendanceStatus === "cancel").length,
         };
 
-    // ==========================================
-    // 7. PAGINATION
-    // ==========================================
-
-    const total = data.length;
+    const total = filteredData.length;
     const totalPages = Math.ceil(total / pageLimit);
     const startIndex = (currentPage - 1) * pageLimit;
-
-    const paginatedData = data.slice(
-      startIndex,
-      startIndex + pageLimit
-    );
+    const paginatedData = filteredData.slice(startIndex, startIndex + pageLimit);
 
     return res.status(200).json({
       success: true,
@@ -10525,15 +10591,23 @@ exports.getAdminAttendance = async (req, res) => {
 };
 
 const CHILD_DB_STATUS = {
-  present: "Complete",   
+  present: "Complete",
   absent: "Absent",
   pending: "Pending",
+};
+
+const deriveTherapistAttendanceFromChildren = (children = []) => {
+  if (!children.length) return "pending";
+  const statuses = children.map((c) => String(c.attendance_status || "Pending"));
+  if (statuses.some((s) => s === "Complete" || s === "Present")) return "present";
+  if (statuses.every((s) => s === "Absent")) return "absent";
+  return "pending";
 };
 
 exports.updateAdminAttendance = async (req, res) => {
   try {
     const role = String(req.user?.role || "").toLowerCase();
-    if (!["admin", "manager"].includes(role)) {
+    if (!["admin", "superadmin", "manager"].includes(role)) {
       return res.status(403).json({ success: false, message: "Admin access required." });
     }
 
@@ -10575,23 +10649,42 @@ exports.updateAdminAttendance = async (req, res) => {
       });
     }
 
+    const syncedChildStatus = CHILD_DB_STATUS[newStatus];
+    const actorId = req.user?._id || req.user?.id;
     let result;
+    let invoiceResult = null;
 
     if (type === "child") {
       const inside = (ap.children || []).some((c) => String(c.childId) === String(childId));
       if (!inside) {
         return res.status(404).json({ success: false, message: "Child not found in this appointment." });
       }
-      const temp_Status = CHILD_DB_STATUS[newStatus];
-      if (temp_Status !== "Complete" && await hasPaidSessionInvoice({ appointmentId, childId })) {
+
+      if (syncedChildStatus !== "Complete" && await hasPaidSessionInvoice({ appointmentId, childId })) {
         return res.status(409).json({
           success: false,
           message: "Cannot change attendance because payment has already been recorded for this session's invoice.",
         });
       }
+
+      // Compute synced therapist status from children after this update
+      const updatedChildren = (ap.children || []).map((c) =>
+        String(c.childId) === String(childId)
+          ? { ...c, attendance_status: syncedChildStatus }
+          : c
+      );
+      const syncedTherapistStatus = deriveTherapistAttendanceFromChildren(updatedChildren);
+
       result = await Scheduling.updateOne(
         { _id: scheduleId },
-        { $set: { "appointments.$[a].children.$[c].attendance_status": CHILD_DB_STATUS[newStatus] } },
+        {
+          $set: {
+            "appointments.$[a].children.$[c].attendance_status": syncedChildStatus,
+            "appointments.$[a].therapist_attendance": syncedTherapistStatus,
+            "appointments.$[a].therapist_attendance_marked_at":
+              syncedTherapistStatus === "pending" ? null : new Date(),
+          },
+        },
         {
           arrayFilters: [
             { "a._id": new mongoose.Types.ObjectId(appointmentId) },
@@ -10599,31 +10692,62 @@ exports.updateAdminAttendance = async (req, res) => {
           ],
         },
       );
+
+      if (!result.matchedCount) {
+        return res.status(404).json({ success: false, message: "Attendance record not found." });
+      }
+
+      invoiceResult = await handlePerSessionAttendanceInvoice({
+        scheduleDoc: doc,
+        appointmentId,
+        childId,
+        attendanceStatus: syncedChildStatus,
+        actorId,
+      });
     } else {
+      // Therapist attendance updated -> sync all children in this appointment too
+      const apChildren = ap.children || [];
+
+      // Guard: do not revert any child who already has a paid per-session invoice
+      if (syncedChildStatus !== "Complete") {
+        for (const c of apChildren) {
+          if (await hasPaidSessionInvoice({ appointmentId, childId: c.childId })) {
+            return res.status(409).json({
+              success: false,
+              message: "Cannot change attendance because payment has already been recorded for this session's invoice.",
+            });
+          }
+        }
+      }
+
       result = await Scheduling.updateOne(
         { _id: scheduleId },
         {
           $set: {
             "appointments.$[a].therapist_attendance": newStatus,
-            "appointments.$[a].therapist_attendance_marked_at": new Date(),
+            "appointments.$[a].therapist_attendance_marked_at":
+              newStatus === "pending" ? null : new Date(),
+            "appointments.$[a].children.$[].attendance_status": syncedChildStatus,
           },
         },
         { arrayFilters: [{ "a._id": new mongoose.Types.ObjectId(appointmentId) }] },
       );
-    }
 
-    if (!result.matchedCount) {
-      return res.status(404).json({ success: false, message: "Attendance record not found." });
-    }
-    let invoiceResult = null;
-    if (type === "child") {
-      invoiceResult = await handlePerSessionAttendanceInvoice({
-        scheduleDoc: doc,
-        appointmentId,
-        childId,
-        attendanceStatus: CHILD_DB_STATUS[newStatus],
-        actorId: req.user?._id || req.user?.id,
-      });
+      if (!result.matchedCount) {
+        return res.status(404).json({ success: false, message: "Attendance record not found." });
+      }
+
+      // Trigger per-session invoice generation / cancellation for each child
+      for (const c of apChildren) {
+        const invRes = await handlePerSessionAttendanceInvoice({
+          scheduleDoc: doc,
+          appointmentId,
+          childId: c.childId,
+          attendanceStatus: syncedChildStatus,
+          actorId,
+        });
+        if (invRes?.invoice) invoiceResult = invRes;
+      }
     }
 
     return res.json({
@@ -10634,8 +10758,6 @@ exports.updateAdminAttendance = async (req, res) => {
         invoice: invoiceResult?.invoice || null,
       },
     });
-
-    // return res.json({ success: true, message: "Attendance updated.", data: { status: newStatus } });
   } catch (error) {
     console.error("updateAdminAttendance:", error);
     return res.status(500).json({ success: false, message: "Failed to update attendance." });

@@ -2304,68 +2304,84 @@ exports.getAttendance = async (req, res) => {
     });
   }
 };
+const CHILD_DB_STATUS_MAP = {
+  present: "Complete",
+  absent: "Absent",
+  pending: "Pending",
+};
+
+const deriveTherapistAttendanceFromChildren = (children = []) => {
+  if (!children.length) return "pending";
+  const statuses = children.map((c) => String(c.attendance_status || "Pending"));
+  if (statuses.some((s) => s === "Complete" || s === "Present")) return "present";
+  if (statuses.every((s) => s === "Absent")) return "absent";
+  return "pending";
+};
+
 exports.updateAttendanceStatus = async (req, res) => {
   try {
     const therapistId = req.user?._id || req.user?.id;
+    const { attendanceId, appointmentId, childId, status } = req.body;
 
-    const {
-      attendanceId,
-      appointmentId,
-      childId,
-      status,
-    } = req.body;
-    if (
-      !attendanceId
-      || !appointmentId
-      || !childId
-      || !status
-    ) {
+    if (!attendanceId || !appointmentId || !childId || !status) {
       return res.status(400).json({
         success: false,
         message: "attendanceId, appointmentId, childId and status are required",
       });
     }
 
-    const dbStatus = status === "Present"
-      ? "Complete"
-      : status;
-    if (dbStatus !== "Complete" && await hasPaidSessionInvoice({ appointmentId, childId })) {
-      return res.status(409).json({
-        success: false,
-        message: "Cannot change attendance because payment has already been recorded for this session's invoice.",
-      });
-    }
-    if (
-      ![
-        "Complete",
-        "Absent",
-        "Pending",
-      ].includes(dbStatus)
-    ) {
+    const dbStatus = status === "Present" ? "Complete" : status;
+
+    if (!["Complete", "Absent", "Pending"].includes(dbStatus)) {
       return res.status(400).json({
         success: false,
         message: "Invalid attendance status",
       });
     }
 
+    if (dbStatus !== "Complete" && await hasPaidSessionInvoice({ appointmentId, childId })) {
+      return res.status(409).json({
+        success: false,
+        message: "Cannot change attendance because payment has already been recorded for this session's invoice.",
+      });
+    }
+
+    // Load current appointment so we can sync therapist_attendance atomically
+    const existingDoc = await Scheduling.findOne({ _id: attendanceId, therapistId })
+      .select("appointments")
+      .lean();
+    const existingAp = existingDoc?.appointments?.find(
+      (a) => String(a._id) === String(appointmentId)
+    );
+
+    if (!existingAp) {
+      return res.status(404).json({
+        success: false,
+        message: "Attendance record not found",
+      });
+    }
+
+    const updatedChildren = (existingAp.children || []).map((c) =>
+      String(c.childId) === String(childId)
+        ? { ...c, attendance_status: dbStatus }
+        : c
+    );
+    const syncedTherapistStatus = deriveTherapistAttendanceFromChildren(updatedChildren);
+
     const updatedDoc = await Scheduling.findOneAndUpdate(
-      {
-        _id: attendanceId,
-        therapistId,
-      },
+      { _id: attendanceId, therapistId },
       {
         $set: {
           "appointments.$[appointment].children.$[child].attendance_status": dbStatus,
+          "appointments.$[appointment].therapist_attendance": syncedTherapistStatus,
+          "appointments.$[appointment].therapist_attendance_marked_at":
+            syncedTherapistStatus === "pending" ? null : new Date(),
         },
       },
       {
         arrayFilters: [
-          {
-            "appointment._id": appointmentId,
-          },
-          {
-            "child.childId": childId,
-          },
+          { "appointment._id": appointmentId },
+          { "child.childId": childId },
         ],
         returnDocument: "after",
       },
@@ -2390,20 +2406,18 @@ exports.updateAttendanceStatus = async (req, res) => {
       success: true,
       message: "Attendance status updated",
       data: updatedDoc,
+      therapistAttendance: syncedTherapistStatus,
       invoice: invoiceResult?.invoice || null,
     });
   } catch (error) {
-    console.error(
-      "updateAttendanceStatus error:",
-      error,
-    );
-
+    console.error("updateAttendanceStatus error:", error);
     return res.status(500).json({
       success: false,
       message: error.message,
     });
   }
 };
+
 exports.updateTherapistAttendance = async (req, res) => {
   try {
     const therapistId = req.user?._id || req.user?.id;
@@ -2417,8 +2431,8 @@ exports.updateTherapistAttendance = async (req, res) => {
     }
 
     if (
-      !mongoose.isValidObjectId(attendanceId)
-      || !mongoose.isValidObjectId(appointmentId)
+      !mongoose.isValidObjectId(attendanceId) ||
+      !mongoose.isValidObjectId(appointmentId)
     ) {
       return res.status(400).json({
         success: false,
@@ -2435,11 +2449,8 @@ exports.updateTherapistAttendance = async (req, res) => {
       });
     }
 
-    const schedule = await Scheduling.findOne({
-      _id: attendanceId,
-      therapistId,
-    })
-      .select("appointments")
+    const schedule = await Scheduling.findOne({ _id: attendanceId, therapistId })
+      .select("therapistId appointments")
       .lean();
 
     const appointment = schedule?.appointments?.find(
@@ -2471,6 +2482,21 @@ exports.updateTherapistAttendance = async (req, res) => {
       });
     }
 
+    const syncedChildStatus = CHILD_DB_STATUS_MAP[nextStatus];
+    const apChildren = appointment.children || [];
+
+    // Guard: prevent changing child away from Complete if a paid session invoice exists
+    if (syncedChildStatus !== "Complete") {
+      for (const c of apChildren) {
+        if (await hasPaidSessionInvoice({ appointmentId, childId: c.childId })) {
+          return res.status(409).json({
+            success: false,
+            message: "Cannot change attendance because payment has already been recorded for this session's invoice.",
+          });
+        }
+      }
+    }
+
     const updatedDoc = await Scheduling.findOneAndUpdate(
       {
         _id: attendanceId,
@@ -2484,18 +2510,33 @@ exports.updateTherapistAttendance = async (req, res) => {
       },
       {
         $set: {
-          "appointments.$.therapist_attendance": nextStatus,
-          "appointments.$.therapist_attendance_marked_at":
+          "appointments.$[a].therapist_attendance": nextStatus,
+          "appointments.$[a].therapist_attendance_marked_at":
             nextStatus === "pending" ? null : new Date(),
+          "appointments.$[a].children.$[].attendance_status": syncedChildStatus,
         },
       },
-      { returnDocument: "after" },
+      {
+        arrayFilters: [{ "a._id": new mongoose.Types.ObjectId(appointmentId) }],
+        returnDocument: "after",
+      },
     );
 
     if (!updatedDoc) {
       return res.status(409).json({
         success: false,
         message: "Attendance could not be updated.",
+      });
+    }
+
+    // Trigger per-session invoice sync for each child
+    for (const c of apChildren) {
+      await handlePerSessionAttendanceInvoice({
+        scheduleDoc: updatedDoc,
+        appointmentId,
+        childId: c.childId,
+        attendanceStatus: syncedChildStatus,
+        actorId: therapistId,
       });
     }
 
@@ -2506,11 +2547,11 @@ exports.updateTherapistAttendance = async (req, res) => {
         attendanceId,
         appointmentId,
         therapistAttendance: nextStatus,
+        childAttendance: syncedChildStatus,
       },
     });
   } catch (error) {
     console.error("updateTherapistAttendance error:", error);
-
     return res.status(500).json({
       success: false,
       message: error.message,
@@ -3509,7 +3550,7 @@ exports.markTherapistAttendance = async (req, res) => {
         message: "Invalid therapist attendance status.",
       });
     }
-
+    
     const now = new Date();
     const year = now.getFullYear();
     const month = now.getMonth() + 1;
@@ -3537,7 +3578,7 @@ exports.markTherapistAttendance = async (req, res) => {
         message: "Appointment not found.",
       });
     }
-
+    
     // Do not permit attendance to be marked more than 5 minutes
     // before the appointment starts.
     const date = new Date(appointment.date);
@@ -3558,18 +3599,49 @@ exports.markTherapistAttendance = async (req, res) => {
         message: "You can mark attendance within 5 minutes of the session start.",
       });
     }
+    const syncedChildStatus =
+      status === "present"
+        ? "Complete"
+        : status === "absent"
+          ? "Absent"
+          : null;
 
+    if (syncedChildStatus && syncedChildStatus !== "Complete") {
+      for (const c of appointment.children || []) {
+        if (await hasPaidSessionInvoice({ appointmentId, childId: c.childId })) {
+          return res.status(409).json({
+            success: false,
+            message: "Cannot change attendance because payment has already been recorded for this session's invoice.",
+          });
+        }
+      }
+    }
     appointment.therapist_attendance = status;
     appointment.therapist_attendance_marked_at = now;
-
+    if (syncedChildStatus) {
+      for (const c of appointment.children || []) {
+        c.attendance_status = syncedChildStatus;
+      }
+    }
     await schedule.save();
-
+    if (syncedChildStatus) {
+      for (const c of appointment.children || []) {
+        await handlePerSessionAttendanceInvoice({
+          scheduleDoc: schedule,
+          appointmentId,
+          childId: c.childId,
+          attendanceStatus: syncedChildStatus,
+          actorId: therapistId,
+        });
+      }
+    }
     return res.status(200).json({
       success: true,
       message: "Therapist attendance marked successfully.",
       data: {
         appointmentId: String(appointment._id),
         therapistAttendance: appointment.therapist_attendance,
+        childAttendance: syncedChildStatus,
         markedAt: appointment.therapist_attendance_marked_at,
         date: dateString,
         startTime: appointment.startTime,
