@@ -835,14 +835,14 @@ const AdminAttendanceReportScreen = ({ navigation }) => {
       : item?.childName
         || item?.name
         || "Unknown Child";
-
+    
     const relatedName = attendanceType === "therapist"
       ? item?.childNames
-        || item?.childrenNames
+        || item?.childName
         || ""
       : item?.therapistName
         || "";
-
+console.log(relatedName,"item")
     const startTime = item?.startTime
       || item?.appointmentTime
       || item?.time
