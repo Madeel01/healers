@@ -839,7 +839,7 @@ export const AuthProvider = ({ children }) => {
 const styles = StyleSheet.create({
   offlineBadge: {
     position: "absolute",
-    top: 100,
+    top: 90,
     alignSelf: "center",
     flexDirection: "row",
     alignItems: "center",
