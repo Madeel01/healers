@@ -2397,8 +2397,8 @@ exports.getTherapistsUsers = async (req, res) => {
   try {
     const userId = req.user.id || req.user._id;
     const page = parseInt(req.query.page) || 1;
-    // const limit = parseInt(req.query.limit) || 5;
-    const limit = 3;
+    const limit = parseInt(req.query.limit) || 5;
+    // const limit = 3;
     const skip = (page - 1) * limit;
     const { search, specialty, status } = req.query;
 
