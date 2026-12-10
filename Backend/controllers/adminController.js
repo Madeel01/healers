@@ -1523,19 +1523,23 @@ exports.deleteManager = async (req, res) => {
   }
 };
 
+
 exports.getProgramTherapists = async (req, res) => {
   try {
     const page = Math.max(Number(req.query.page) || 1, 1);
+
     const limit = Math.min(
       Math.max(Number(req.query.limit) || 5, 1),
       50
     );
+
     const search = String(req.query.search || "").trim();
 
     const escapeRegex = (value) =>
       value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
     const pipeline = [
+      // Join therapist
       {
         $lookup: {
           from: "users",
@@ -1544,8 +1548,12 @@ exports.getProgramTherapists = async (req, res) => {
           as: "therapist",
         },
       },
-      { $unwind: "$therapist" },
 
+      {
+        $unwind: "$therapist",
+      },
+
+      // Only active therapists
       {
         $match: {
           "therapist.role": "Therapist",
@@ -1553,36 +1561,92 @@ exports.getProgramTherapists = async (req, res) => {
         },
       },
 
-      // Get therapist specialty
+      // Match specialty string with Service ObjectId
       {
         $lookup: {
-          from: "specialties",
-          localField: "therapist.specialtyId",
-          foreignField: "_id",
-          as: "specialty",
+          from: "services",
+          let: {
+            specialtyId: "$specialty",
+          },
+          pipeline: [
+            {
+              $match: {
+                $expr: {
+                  $eq: [
+                    "$_id",
+                    {
+                      $convert: {
+                        input: "$$specialtyId",
+                        to: "objectId",
+                        onError: null,
+                        onNull: null,
+                      },
+                    },
+                  ],
+                },
+              },
+            },
+            {
+              $project: {
+                _id: 1,
+                label: 1,
+                color: 1,
+                bg: 1,
+              },
+            },
+          ],
+          as: "specialtyDetails",
         },
       },
+
       {
         $unwind: {
-          path: "$specialty",
+          path: "$specialtyDetails",
           preserveNullAndEmptyArrays: true,
         },
       },
 
+      // One record per therapist
       {
         $group: {
           _id: "$therapist._id",
-          fullName: { $first: "$therapist.fullName" },
-          email: { $first: "$therapist.email" },
-          profileImage: { $first: "$therapist.profileImage" },
-          isActive: { $first: "$therapist.isActive" },
 
-          specialtyId: { $first: "$specialty._id" },
-          specialtyName: { $first: "$specialty.name" },
+          fullName: {
+            $first: "$therapist.fullName",
+          },
+
+          email: {
+            $first: "$therapist.email",
+          },
+
+          profileImage: {
+            $first: "$therapist.profileImage",
+          },
+
+          isActive: {
+            $first: "$therapist.isActive",
+          },
+
+          specialtyId: {
+            $first: "$specialtyDetails._id",
+          },
+
+          specialtyName: {
+            $first: "$specialtyDetails.label",
+          },
+
+          specialtyColor: {
+            $first: "$specialtyDetails.color",
+          },
+
+          specialtyBg: {
+            $first: "$specialtyDetails.bg",
+          },
         },
       },
     ];
 
+    // Search therapist and specialty
     if (search) {
       const regex = escapeRegex(search);
 
@@ -1598,17 +1662,28 @@ exports.getProgramTherapists = async (req, res) => {
     }
 
     pipeline.push(
-      { $sort: { fullName: 1, _id: 1 } },
+      {
+        $sort: {
+          fullName: 1,
+          _id: 1,
+        },
+      },
       {
         $facet: {
-          metadata: [{ $count: "total" }],
+          metadata: [
+            { $count: "total" },
+          ],
           data: [
             { $skip: (page - 1) * limit },
             { $limit: limit },
             {
               $project: {
                 _id: 0,
-                therapistId: { $toString: "$_id" },
+
+                therapistId: {
+                  $toString: "$_id",
+                },
+
                 fullName: 1,
                 email: 1,
                 profileImage: 1,
@@ -1616,14 +1691,18 @@ exports.getProgramTherapists = async (req, res) => {
 
                 specialtyId: {
                   $cond: [
-                    { $ifNull: ["$specialtyId", false] },
+                    { $ne: ["$specialtyId", null] },
                     { $toString: "$specialtyId" },
                     null,
                   ],
                 },
+
                 specialtyName: {
                   $ifNull: ["$specialtyName", null],
                 },
+
+                specialtyColor: 1,
+                specialtyBg: 1,
               },
             },
           ],
@@ -1645,6 +1724,7 @@ exports.getProgramTherapists = async (req, res) => {
       hasMore: page * limit < total,
       data,
     });
+
   } catch (error) {
     console.error("getProgramTherapists:", error);
 
