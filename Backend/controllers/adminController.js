@@ -1528,11 +1528,12 @@ exports.getProgramTherapists = async (req, res) => {
     const page = Math.max(Number(req.query.page) || 1, 1);
     const limit = Math.min(
       Math.max(Number(req.query.limit) || 5, 1),
-      50,
+      50
     );
     const search = String(req.query.search || "").trim();
 
-    const escapeRegex = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const escapeRegex = (value) =>
+      value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
     const pipeline = [
       {
@@ -1544,12 +1545,30 @@ exports.getProgramTherapists = async (req, res) => {
         },
       },
       { $unwind: "$therapist" },
+
       {
         $match: {
           "therapist.role": "Therapist",
           "therapist.isActive": true,
         },
       },
+
+      // Get therapist specialty
+      {
+        $lookup: {
+          from: "specialties",
+          localField: "therapist.specialtyId",
+          foreignField: "_id",
+          as: "specialty",
+        },
+      },
+      {
+        $unwind: {
+          path: "$specialty",
+          preserveNullAndEmptyArrays: true,
+        },
+      },
+
       {
         $group: {
           _id: "$therapist._id",
@@ -1557,6 +1576,9 @@ exports.getProgramTherapists = async (req, res) => {
           email: { $first: "$therapist.email" },
           profileImage: { $first: "$therapist.profileImage" },
           isActive: { $first: "$therapist.isActive" },
+
+          specialtyId: { $first: "$specialty._id" },
+          specialtyName: { $first: "$specialty.name" },
         },
       },
     ];
@@ -1569,6 +1591,7 @@ exports.getProgramTherapists = async (req, res) => {
           $or: [
             { fullName: { $regex: regex, $options: "i" } },
             { email: { $regex: regex, $options: "i" } },
+            { specialtyName: { $regex: regex, $options: "i" } },
           ],
         },
       });
@@ -1590,11 +1613,22 @@ exports.getProgramTherapists = async (req, res) => {
                 email: 1,
                 profileImage: 1,
                 isActive: 1,
+
+                specialtyId: {
+                  $cond: [
+                    { $ifNull: ["$specialtyId", false] },
+                    { $toString: "$specialtyId" },
+                    null,
+                  ],
+                },
+                specialtyName: {
+                  $ifNull: ["$specialtyName", null],
+                },
               },
             },
           ],
         },
-      },
+      }
     );
 
     const [result] = await TherapistAssignment.aggregate(pipeline);
@@ -1613,6 +1647,7 @@ exports.getProgramTherapists = async (req, res) => {
     });
   } catch (error) {
     console.error("getProgramTherapists:", error);
+
     return res.status(500).json({
       success: false,
       message: "Failed to fetch therapists.",

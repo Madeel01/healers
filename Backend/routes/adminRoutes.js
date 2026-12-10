@@ -127,10 +127,10 @@ router.post("/children/:childId/custom/:appointmentId/postpone", protect, requir
 router.post("/appointments/bulk-postpone", protect, requirePermission("scheduling"),bulkPostponeAppointments);
 
 router.get("/schedule", protect, requirePermission("scheduling"),getSessions);
-router.get("/overview", protect, getAdminOverview);
+router.get("/overview", protect, checkRole("Admin", "Manager"), getAdminOverview);
 router.get("/get_therapists", protect, getTherapistsUsers);
-router.get("/get_therapists_child", assignTherapistsUsers);
-router.get("/users", protect, getUsersByRole);
+router.get("/get_therapists_child", protect, assignTherapistsUsers);
+router.get("/users", protect, checkRole("Admin", "Manager"), getUsersByRole);
 router.get("/all_users", protect, checkRole("Admin"),getAllUsers);
 router.post("/admins", protect, checkRole("Admin"),createAdmin);
 router.put("/admins/:id", protect, checkRole("Admin"),updateAdmin);
@@ -189,7 +189,7 @@ router.put("/complaints/:id/resolve", protect, requirePermission("complaints"),r
 router.put("/complaints/:id/priority", protect, requirePermission("complaints"),updateComplaintPriority);
 router.get("/complaints/:id/messages", protect, requirePermission("complaints"),getComplaintMessages);
 router.post("/complaints/:id/messages", protect, requirePermission("complaints"),sendComplaintMessage);
-router.get("/parents", getParents);
+router.get("/parents", protect, getParents);
 
 router.get("/notifications", protect, getMyNotifications);
 router.put("/notifications/:id/read", protect, markNotificationRead);
