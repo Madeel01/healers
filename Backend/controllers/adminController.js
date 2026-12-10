@@ -2397,7 +2397,8 @@ exports.getTherapistsUsers = async (req, res) => {
   try {
     const userId = req.user.id || req.user._id;
     const page = parseInt(req.query.page) || 1;
-    const limit = parseInt(req.query.limit) || 5;
+    // const limit = parseInt(req.query.limit) || 5;
+    const limit = 3;
     const skip = (page - 1) * limit;
     const { search, specialty, status } = req.query;
 
@@ -2499,15 +2500,31 @@ exports.getTherapistsUsers = async (req, res) => {
       });
     }
 
-    pipeline.push({ $skip: skip }, { $limit: limit });
+    pipeline.push({
+      $facet: {
+        metadata: [
+          { $count: "total" },
+        ],
+        data: [
+          { $skip: skip },
+          { $limit: limit },
+        ],
+      },
+    });
+    
 
-    const therapists = await User.aggregate(pipeline);
+    const [result] = await User.aggregate(pipeline);
+
+    const therapists = result?.data || [];
+    const total = result?.metadata?.[0]?.total || 0;
+
     const specialties = await TherapistAssignment.distinct("specialty");
 
     return res.status(200).json({
       success: true,
       page,
       count: therapists.length,
+      totalCount:total,
       hasMore: therapists.length === limit,
       data: therapists,
       specialties: specialties,
