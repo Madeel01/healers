@@ -1,5 +1,6 @@
 const express = require("express");
 const router = express.Router();
+const { protect, checkRole } = require("../middleware/authMiddleware");
 
 const {
   createSchedule,
@@ -11,18 +12,18 @@ const {
   getChildSchedules,
 } = require("../controllers/SchedulingController");
 
-router.post("/", createSchedule);
+router.post("/", protect, createSchedule);
 
-router.get("/", getSchedule);
+router.get("/", protect, getSchedule);
 
-router.post("/appointment", addAppointment);
+router.post("/appointment", protect, addAppointment);
 
-router.put("/appointment", updateAppointment);
+router.put("/appointment", protect, updateAppointment);
 
-router.delete("/appointment", deleteAppointment);
+router.delete("/appointment", protect , deleteAppointment);
 
-router.get("/therapist", getTherapistSchedules);
+router.get("/therapist", protect ,getTherapistSchedules);
 
-router.get("/child", getChildSchedules);
+router.get("/child", protect, getChildSchedules);
 
 module.exports = router;

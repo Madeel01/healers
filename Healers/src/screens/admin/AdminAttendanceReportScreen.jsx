@@ -842,7 +842,6 @@ const AdminAttendanceReportScreen = ({ navigation }) => {
         || ""
       : item?.therapistName
         || "";
-console.log(relatedName,"item")
     const startTime = item?.startTime
       || item?.appointmentTime
       || item?.time
