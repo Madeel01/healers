@@ -171,11 +171,19 @@ function SessionRow({ s, past, onPress, onLongPress, specMeta, selectMode, selec
   const tm = TYPE_META[s.sessionType];
   const att = attendanceSummary(s.children);
   const isCustom = s.type === "custom";
-  const sub = isCustom ? s.children[0]?.fullName : past
-    ? s.children.length === 0
-      ? "No children"
-      : `${att.present} present · ${att.absent} absent${att.pending ? ` · ${att.pending} pending` : ""}`
-    : `${s.children.length} ${s.children.length === 1 ? "child" : "children"}`;
+  const kids = s.children || [];
+  const isMulti = isCustom && kids.length > 1;
+  const sub = isCustom
+    ? isMulti
+      ? past
+        ? `${kids.length} children · ${att.present} present · ${att.absent} absent${att.pending ? ` · ${att.pending} pending` : ""}`
+        : kids.map((k) => k.fullName).join(", ")
+      : kids[0]?.fullName
+    : past
+      ? kids.length === 0
+        ? "No children"
+        : `${att.present} present · ${att.absent} absent${att.pending ? ` · ${att.pending} pending` : ""}`
+      : `${kids.length} ${kids.length === 1 ? "child" : "children"}`;
   const selectable = isSelectable(s);
   return (
     <TouchableOpacity
@@ -206,11 +214,16 @@ function SessionRow({ s, past, onPress, onLongPress, specMeta, selectMode, selec
         <View style={{ flex: 1 }}>
           <Text style={[styles.sessionTime, isInactive(s) && styles.struck]}>{timeRange(s)}</Text>
           <Text style={styles.sessionSub} numberOfLines={1}>
-            {s.batchName || (s.type === "custom" ? "Appointment with" : "Individual session")}
+            {s.batchName || (isMulti ? `Multi-Child Session (${kids.length})` : s.type === "custom" ? "Appointment with" : "Individual session")}
           </Text>
-          <Text style={styles.sessionMeta}>{sub}</Text>
+          <Text style={styles.sessionMeta} numberOfLines={1}>{sub}</Text>
         </View>
         <View style={{ alignItems: "flex-end", gap: 4 }}>
+          {isMulti && (
+            <View style={[styles.chip, { backgroundColor: "#E0F2FE" }]}>
+              <Text style={[styles.chipText, { color: "#0369A1" }]}>{kids.length} Kids</Text>
+            </View>
+          )}
           {/* {s.type === "custom"
             ? (
               <View style={[styles.chip, { backgroundColor: "#F3E8FF" }]}>
@@ -475,33 +488,64 @@ export default function TherapistScheduleScreen({ navigation, route }) {
       },
     ]);
 
-  const cancelAppointment = (s) => {
-    const childId = s.children?.[0]?.childId;
+  const cancelAppointment = (s, specificChild = null) => {
+    const kids = s.children || [];
+    const isWholeMulti = !specificChild && kids.length > 1;
+    const childId = specificChild?.childId || kids[0]?.childId;
     if (!childId) return;
     confirmAction({
-      title: "Cancel appointment",
-      message: `Cancel the appointment on ${prettyFull(s.date)}? It stays in the list as cancelled.`,
-      confirmText: "Cancel appointment",
-      call: () => cancelChildCustomAppointment(childId, s.id),
-      success: "Appointment cancelled.",
+      title: specificChild
+        ? `Remove ${specificChild.fullName}`
+        : isWholeMulti
+          ? `Cancel session for all ${kids.length} children`
+          : "Cancel appointment",
+      message: specificChild
+        ? `Remove ${specificChild.fullName} from the shared session on ${prettyFull(s.date)}?`
+        : isWholeMulti
+          ? `Cancel this shared session on ${prettyFull(s.date)} for ALL ${kids.length} children?`
+          : `Cancel the appointment on ${prettyFull(s.date)}? It stays in the list as cancelled.`,
+      confirmText: specificChild ? "Remove child" : "Cancel appointment",
+      call: () => cancelChildCustomAppointment(childId, s.id, isWholeMulti ? "all" : "single"),
+      success: specificChild ? `${specificChild.fullName} removed from session.` : "Appointment cancelled.",
     });
   };
 
-  const deleteAppointment = (s) => {
-    const childId = s.children?.[0]?.childId;
+  const deleteAppointment = (s, specificChild = null) => {
+    const kids = s.children || [];
+    const isWholeMulti = !specificChild && kids.length > 1;
+    const childId = specificChild?.childId || kids[0]?.childId;
     if (!childId) return;
     confirmAction({
-      title: "Delete appointment",
-      message: `Permanently delete the appointment on ${prettyFull(s.date)}?`,
+      title: specificChild
+        ? `Delete ${specificChild.fullName}`
+        : isWholeMulti
+          ? `Delete session for all ${kids.length} children`
+          : "Delete appointment",
+      message: specificChild
+        ? `Permanently remove ${specificChild.fullName} from the session on ${prettyFull(s.date)}?`
+        : isWholeMulti
+          ? `Permanently delete this shared session on ${prettyFull(s.date)} for ALL ${kids.length} children?`
+          : `Permanently delete the appointment on ${prettyFull(s.date)}?`,
       confirmText: "Delete",
-      call: () => deleteChildCustomAppointment(childId, s.id),
-      success: "Appointment deleted.",
+      call: () => deleteChildCustomAppointment(childId, s.id, isWholeMulti ? "all" : "single"),
+      success: specificChild ? `${specificChild.fullName} deleted from session.` : "Appointment deleted.",
     });
   };
 
-  const postponeAppointment = (s) => {
+  const postponeAppointment = (s, specificChild = null) => {
+    const kids = s.children || [];
+    const scope = !specificChild && kids.length > 1 ? "all" : "single";
     setDetail(null);
-    setTimeout(() => setPostponeTarget(s), Platform.OS === "ios" ? 400 : 0);
+    setTimeout(
+      () =>
+        setPostponeTarget({
+          ...s,
+          _postponeScope: scope,
+          _postponeChildId: specificChild?.childId || kids[0]?.childId,
+          _postponeChildName: specificChild?.fullName || "",
+        }),
+      Platform.OS === "ios" ? 400 : 0
+    );
   };
 
   useEffect(() => {
@@ -525,9 +569,9 @@ export default function TherapistScheduleScreen({ navigation, route }) {
   }, [pickerOpen, pickerSearch]);
 
   const openPicker = () => {
-    setPickerSearch("");
-    setPickerItems([]);
-    setPickerOpen(true);
+    navigation.navigate("ChildCustomAppointment", {
+      therapistIdByScreen: therapistId,
+    });
   };
 
   const pickChild = (c) => {
@@ -581,7 +625,11 @@ export default function TherapistScheduleScreen({ navigation, route }) {
     if (!selectedIds.length) return;
     const items = upcoming
       .filter((s) => selectedIds.includes(s.id))
-      .map((s) => ({ childId: s.children?.[0]?.childId, appointmentId: s.id }))
+      .map((s) => ({
+        childId: s.children?.[0]?.childId,
+        appointmentId: s.id,
+        scope: (s.children || []).length > 1 ? "all" : "single",
+      }))
       .filter((i) => i.childId);
 
     Alert.alert(
@@ -622,7 +670,12 @@ export default function TherapistScheduleScreen({ navigation, route }) {
       .map((s) => ({
         id: s.id,
         childId: s.children?.[0]?.childId,
-        childName: s.children?.[0]?.fullName,
+        childIds: (s.children || []).map((c) => c.childId),
+        scope: (s.children || []).length > 1 ? "all" : "single",
+        childName:
+          (s.children || []).length > 1
+            ? `${s.children.length} children`
+            : s.children?.[0]?.fullName,
         date: s.date,
         startTime: s.startTime,
         endTime: s.endTime,
@@ -931,7 +984,11 @@ export default function TherapistScheduleScreen({ navigation, route }) {
                 </View>
 
                 <Text style={styles.sheetBatch}>
-                  {detail.type === "custom" ? "Type: Individual " : `Batch: ${detail.batchName || "N/A"}`}
+                  {detail.type === "custom"
+                    ? (detail.children.length > 1
+                        ? `Type: Multi-Child Session (${detail.children.length})`
+                        : "Type: Individual")
+                    : `Batch: ${detail.batchName || "N/A"}`}
                 </Text>
                 {(detail.children.length === 0 || detail.children.length > 1) && (
                   <Text style={styles.sheetSection}>Children ({detail.children.length})</Text>
@@ -960,7 +1017,7 @@ export default function TherapistScheduleScreen({ navigation, route }) {
                             textStyle={styles.avatarText}
                           />
 
-                          <Text style={[styles.childName, { flex: 1 }]}>
+                          <Text style={[styles.childName, { flex: 1 }]} numberOfLines={1}>
                             {c.fullName}
                           </Text>
 
@@ -969,6 +1026,36 @@ export default function TherapistScheduleScreen({ navigation, route }) {
                               <Text style={[styles.chipText, { color: a.color }]}>
                                 {a.label}
                               </Text>
+                            </View>
+                          )}
+
+                          {detail.type === "custom" && !detail.isPast && !isInactive(detail) && (
+                            <View style={styles.perChildActions}>
+                              {detail.canPostpone && (
+                                <TouchableOpacity
+                                  style={[styles.miniActBtn, { backgroundColor: "#F3E8FF" }]}
+                                  onPress={() => postponeAppointment(detail, c)}
+                                  disabled={acting}
+                                >
+                                  <Feather name="calendar" size={13} color="#7E22CE" />
+                                </TouchableOpacity>
+                              )}
+                              {detail.canCancel && (
+                                <TouchableOpacity
+                                  style={[styles.miniActBtn, { backgroundColor: "#FEF3C7" }]}
+                                  onPress={() => cancelAppointment(detail, c)}
+                                  disabled={acting}
+                                >
+                                  <Feather name="x-circle" size={13} color="#B45309" />
+                                </TouchableOpacity>
+                              )}
+                              <TouchableOpacity
+                                style={[styles.miniActBtn, { backgroundColor: "#FEE2E2" }]}
+                                onPress={() => deleteAppointment(detail, c)}
+                                disabled={acting}
+                              >
+                                <Feather name="trash-2" size={13} color="#DC2626" />
+                              </TouchableOpacity>
                             </View>
                           )}
                         </View>
@@ -995,7 +1082,7 @@ export default function TherapistScheduleScreen({ navigation, route }) {
                             bg="#F3E8FF"
                             color="#7E22CE"
                             disabled={acting}
-                            title="Postpone"
+                            title={detail.children.length > 1 ? `Postpone All (${detail.children.length} children)` : "Postpone"}
                             sub="Choose a new date and available time"
                             onPress={() => postponeAppointment(detail)}
                           />
@@ -1006,7 +1093,7 @@ export default function TherapistScheduleScreen({ navigation, route }) {
                             bg="#FEF3C7"
                             color="#B45309"
                             disabled={acting}
-                            title="Cancel appointment"
+                            title={detail.children.length > 1 ? `Cancel All (${detail.children.length} children)` : "Cancel appointment"}
                             sub="Keep it in history as cancelled"
                             onPress={() => cancelAppointment(detail)}
                           />
@@ -1017,7 +1104,7 @@ export default function TherapistScheduleScreen({ navigation, route }) {
                             bg="#FEE2E2"
                             color="#DC2626"
                             disabled={acting}
-                            title="Delete"
+                            title={detail.children.length > 1 ? `Delete All (${detail.children.length} children)` : "Delete"}
                             sub="Remove this appointment completely"
                             onPress={() => deleteAppointment(detail)}
                           />
@@ -1130,7 +1217,9 @@ export default function TherapistScheduleScreen({ navigation, route }) {
       )}
       <PostponeCustomModal
         visible={!!postponeTarget}
-        childId={postponeTarget?.children?.[0]?.childId}
+        childId={postponeTarget?._postponeChildId || postponeTarget?.children?.[0]?.childId}
+        scope={postponeTarget?._postponeScope || "single"}
+        childName={postponeTarget?._postponeChildName || ""}
         appointment={postponeTarget}
         onClose={() => setPostponeTarget(null)}
         onDone={() => {
@@ -1393,4 +1482,12 @@ const styles = StyleSheet.create({
   bulkCancel: { backgroundColor: "#FEE2E2" },
   bulkOff: { opacity: 0.4 },
   bulkText: { fontSize: fontSize(14), fontFamily: fonts.semiBold },
+  perChildActions: { flexDirection: "row", alignItems: "center", gap: 6 },
+  miniActBtn: {
+    width: 28,
+    height: 28,
+    borderRadius: 8,
+    alignItems: "center",
+    justifyContent: "center",
+  },
 });

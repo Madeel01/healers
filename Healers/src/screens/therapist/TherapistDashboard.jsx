@@ -21,6 +21,7 @@ import {
 } from 'react-native';
 
 import Feather from '@expo/vector-icons/Feather';
+import MaterialCommunityIcons from '@expo/vector-icons/MaterialCommunityIcons';
 import MaterialIcons from '@expo/vector-icons/MaterialIcons';
 import {
   useFocusEffect,
@@ -101,7 +102,8 @@ export default function TherapistDashboardScreen({ navigation }) {
 
   const [showTherapistAttendanceModal, setShowTherapistAttendanceModal] = useState(false);
   const [attendanceSubmitting, setAttendanceSubmitting] = useState(false);
-  const [dismissedAppointmentId, setDismissedAppointmentId] = useState(null);
+  const dismissedIdsRef = useRef(new Set());
+  const markedIdsRef = useRef(new Set());
   const [clockNow, setClockNow] = useState(Date.now());
 
   useFocusEffect(
@@ -251,29 +253,28 @@ export default function TherapistDashboardScreen({ navigation }) {
     }, []),
   );
 
-  const fetchTherapistAttendance = async () => {
+  const fetchTherapistAttendance = useCallback(async () => {
     try {
       const response = await getTherapistAttendanceApi();
-      const result = response?.data?.success
-        ? response.data
-        : response;
-
+      const result = response?.data?.success ? response.data : response;
       if (result?.success) {
         const data = result.data || {};
+        const due = data.dueAppointment || null;
+        const dueId = due?.appointmentId ? String(due.appointmentId) : null;
+        const isPending =
+          dueId &&
+          String(due.therapistAttendance || "pending").toLowerCase() === "pending" &&
+          !markedIdsRef.current.has(dueId);
 
         setTherapistAttendance({
           latestAttendance: data.latestAttendance || null,
-          dueAppointment: data.dueAppointment || null,
+          dueAppointment: isPending ? due : null,
         });
 
-        const due = data.dueAppointment;
-
-        if (
-          due?.appointmentId
-          && due.therapistAttendance === "pending"
-          && due.appointmentId !== dismissedAppointmentId
-        ) {
+        if (isPending && !dismissedIdsRef.current.has(dueId)) {
           setShowTherapistAttendanceModal(true);
+        } else {
+          setShowTherapistAttendanceModal(false);
         }
       }
     } catch (error) {
@@ -282,7 +283,7 @@ export default function TherapistDashboardScreen({ navigation }) {
         error?.response?.data || error.message,
       );
     }
-  };
+  }, []);
 
   const submitTherapistAttendance = async (status) => {
     const appointment = therapistAttendance.dueAppointment;
@@ -291,46 +292,39 @@ export default function TherapistDashboardScreen({ navigation }) {
       return;
     }
 
+    const apId = String(appointment.appointmentId);
+
     try {
       setAttendanceSubmitting(true);
 
-      const response = await markTherapistAttendanceApi(
-        appointment.appointmentId,
-        status,
-      );
-
-      const result = response?.data?.success
-        ? response.data
-        : response;
+      const response = await markTherapistAttendanceApi(apId, status);
+      const result = response?.data?.success ? response.data : response;
 
       if (!result?.success) {
-        throw new Error(
-          result?.message || "Unable to mark attendance.",
-        );
+        throw new Error(result?.message || "Unable to mark attendance.");
       }
 
       const saved = result.data;
 
+      // Immediately mark this appointment ID as completed so popup NEVER re-opens for it
+      markedIdsRef.current.add(apId);
+      dismissedIdsRef.current.add(apId);
+      setShowTherapistAttendanceModal(false);
+
       setTherapistAttendance((previous) => ({
         ...previous,
         latestAttendance: saved,
-        dueAppointment: {
-          ...appointment,
-          therapistAttendance: saved.therapistAttendance,
-          markedAt: saved.markedAt,
-        },
+        dueAppointment: null,
       }));
 
-      setShowTherapistAttendanceModal(false);
-      setDismissedAppointmentId(appointment.appointmentId);
-
+      // Re-fetch: only opens again if there is ANOTHER different pending session currently due
       await fetchTherapistAttendance();
     } catch (error) {
       Alert.alert(
         "Attendance",
-        error?.response?.data?.message
-          || error.message
-          || "Unable to mark therapist attendance.",
+        error?.response?.data?.message ||
+          error.message ||
+          "Unable to mark therapist attendance.",
       );
     } finally {
       setAttendanceSubmitting(false);
@@ -341,7 +335,7 @@ export default function TherapistDashboardScreen({ navigation }) {
     const appointment = therapistAttendance.dueAppointment;
 
     if (appointment?.appointmentId) {
-      setDismissedAppointmentId(appointment.appointmentId);
+      dismissedIdsRef.current.add(String(appointment.appointmentId));
     }
 
     setShowTherapistAttendanceModal(false);
@@ -419,7 +413,7 @@ export default function TherapistDashboardScreen({ navigation }) {
       }, 30000);
 
       return () => clearInterval(refreshInterval);
-    }, [userId]),
+    }, [userId, fetchTherapistAttendance]),
   );
 
   return (
@@ -701,17 +695,20 @@ export default function TherapistDashboardScreen({ navigation }) {
         <Text style={styles.sectionHeaderTitle}>Quick Actions</Text>
 
         <View style={styles.actionsRow}>
-          {
-            /* <TouchableOpacity
+          <TouchableOpacity
             style={styles.actionItem}
-            onPress={() => navigation.navigate("ProgramBuilder")}
+            activeOpacity={0.85}
+            onPress={() => navigation.navigate("TherapistProgramBuilder")}
           >
-            <View style={[styles.actionIconBox, { backgroundColor: "#DBEAFE" }]}>
-              <Feather name="plus" size={fontSize(24)} color="#1669A9" />
+            <View style={[styles.actionIconBox, { backgroundColor: "#F3E8FF" }]}>
+              <MaterialCommunityIcons
+                name="view-grid-plus"
+                size={fontSize(22)}
+                color="#9333EA"
+              />
             </View>
-            <Text style={styles.actionLabel}>Add Child Program</Text>
-          </TouchableOpacity> */
-          }
+            <Text style={styles.actionLabel}>Program Builder</Text>
+          </TouchableOpacity>
 
           <TouchableOpacity
             style={styles.actionItem}
@@ -806,8 +803,11 @@ export default function TherapistDashboardScreen({ navigation }) {
           {stats.nextSession
             ? (
               <>
-                <Text style={styles.bannerTitle}>
-                  {stats.nextSession.childName} • {formatTo12Hour(stats.nextSession.startTime)}
+                <Text style={styles.bannerTitle} numberOfLines={2}>
+                  {stats.nextSession.isMultiChild
+                    ? `Shared (${stats.nextSession.childrenCount}): ${stats.nextSession.childName}`
+                    : stats.nextSession.childName}{" "}
+                  • {formatTo12Hour(stats.nextSession.startTime)}
                 </Text>
                 <Text style={styles.bannerDescription}>
                   Session Date: {formatSessionDate(stats.nextSession.date)}{" "}
@@ -870,15 +870,24 @@ export default function TherapistDashboardScreen({ navigation }) {
             </Text>
 
             {therapistAttendance.dueAppointment && (
-              <Text style={styles.attendanceSessionTime}>
-                Session: {formatTo12Hour(
-                  therapistAttendance.dueAppointment.startTime,
+              <>
+                {!!therapistAttendance.dueAppointment.childName && (
+                  <Text style={styles.attendanceModalSubtitle} numberOfLines={2}>
+                    {therapistAttendance.dueAppointment.childrenCount > 1
+                      ? `Shared Session (${therapistAttendance.dueAppointment.childrenCount} children): ${therapistAttendance.dueAppointment.childName}`
+                      : `Child: ${therapistAttendance.dueAppointment.childName}`}
+                  </Text>
                 )}
-                {" - "}
-                {formatTo12Hour(
-                  therapistAttendance.dueAppointment.endTime,
-                )}
-              </Text>
+                <Text style={styles.attendanceSessionTime}>
+                  Session: {formatTo12Hour(
+                    therapistAttendance.dueAppointment.startTime,
+                  )}
+                  {" - "}
+                  {formatTo12Hour(
+                    therapistAttendance.dueAppointment.endTime,
+                  )}
+                </Text>
+              </>
             )}
 
             <View style={styles.attendanceOptionsGrid}>

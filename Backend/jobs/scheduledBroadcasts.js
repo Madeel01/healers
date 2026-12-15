@@ -77,7 +77,6 @@ async function processDueBroadcasts() {
         notification.sentAt = new Date();
 
         await notification.save();
-        await sendBulkPushToUsers()
 
         notification.status = "sent";
         await notification.save();

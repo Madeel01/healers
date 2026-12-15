@@ -204,7 +204,7 @@ export default function InvoiceManagementScreen({
   useEffect(() => {
     const timer = setTimeout(() => {
       setDebouncedSearch(searchQuery.trim());
-    }, 500);
+    }, 300);
 
     return () => clearTimeout(timer);
   }, [searchQuery]);
@@ -1594,12 +1594,13 @@ export default function InvoiceManagementScreen({
         data={invoices}
         keyExtractor={(item) => String(item._id)}
         renderItem={renderInvoice}
-        ListHeaderComponent={renderHeader}
+        ListHeaderComponent={renderHeader()}
         ListEmptyComponent={renderEmpty}
         ListFooterComponent={renderFooter}
         contentContainerStyle={styles.listContent}
         showsVerticalScrollIndicator={false}
         keyboardShouldPersistTaps="handled"
+        keyboardDismissMode="none"
         onScrollBeginDrag={() => {
           scrollTriggeredRef.current = true;
         }}

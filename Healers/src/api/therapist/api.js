@@ -69,11 +69,21 @@ export const getChildStatsApi = async (childId, therapistId) => {
   return response.data;
 };
 
-export const feedbackManagement = async (ID, selectedChildId, monthRange) => {
+export const feedbackManagement = async (
+  ID,
+  selectedChildId = "all",
+  { dateFilter = "all", fromDate = "", toDate = "" } = {},
+) => {
+  const targetChildId = selectedChildId || "all";
   const response = await apiClient.get(
-    `/therapist/feedback_management/${selectedChildId}`,
+    `/therapist/feedback_management/${targetChildId}`,
     {
-      params: { ID, monthRange },
+      params: {
+        ID,
+        dateFilter,
+        ...(dateFilter === "custom" && fromDate ? { fromDate } : {}),
+        ...(dateFilter === "custom" && toDate ? { toDate } : {}),
+      },
     },
   );
   return response.data;
@@ -320,4 +330,53 @@ export const getShareStatusApi = async (videoId, search = "") => {
 export const updateVideoSharingApi = async (videoId, payload) => {
   const response = await apiClient.post(`/therapist/weekly-videos/${videoId}/share`, payload);
   return response.data;
+};
+
+export const getTherapistSlotOptionsApi = async (body) => {
+  const res = await apiClient.post("/therapist/schedule/slot-options", body);
+  return res.data;
+};
+
+export const therapistCancelAppointmentsApi = async (items) => {
+  const res = await apiClient.post("/therapist/schedule/cancel", { items });
+  return res.data;
+};
+
+export const therapistPostponeAppointmentApi = async (body) => {
+  const res = await apiClient.post("/therapist/schedule/postpone", body);
+  return res.data;
+};
+
+export const getProgramGoalSuggestionsApi = async ({
+  serviceName = "",
+  serviceId = "",
+  q = "",
+  exclude = [],
+  limit = 4,
+} = {}) => {
+  const res = await apiClient.get("/therapist/program/goal-suggestions", {
+    params: {
+      serviceName,
+      serviceId,
+      q,
+      exclude: Array.isArray(exclude) ? exclude.join("||") : "",
+      limit,
+    },
+  });
+  return res.data;
+};
+
+export const getProgramServicesApi = async () => {
+  const res = await apiClient.get("/therapist/program/services");
+  return res.data;
+};
+
+export const getMyTherapistProgramsApi = async (params = {}) => {
+  const res = await apiClient.get("/therapist/my-programs", { params });
+  return res.data;
+};
+
+export const resubmitTherapistProgramApi = async (programId, payload) => {
+  const res = await apiClient.put(`/therapist/program/${programId}/resubmit`, payload);
+  return res.data;
 };

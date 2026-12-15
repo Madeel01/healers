@@ -40,6 +40,7 @@ const UserPermission = require("../models/UserPermission");
 const Invoice = require("../models/invoice");
 const { handlePerSessionAttendanceInvoice, hasPaidSessionInvoice } = require("../utils/sessionInvoiceService");
 const { cleanGroupIds, validateGroupIds, replaceManagerGroups } = require("../utils/managerGroups");
+const { recordClinicGoalSuggestions } = require("../utils/goalSuggestionsService");
 
 
 const PAST_DAYS = 365;
@@ -713,6 +714,25 @@ const loadBatchAppointments = (batchId, extraMatch = {}) => {
     },
   ]);
 };
+
+const therapistAllowsMultipleChildren = async (therapistId) => {
+  if (!mongoose.isValidObjectId(therapistId)) return false;
+  const assignments = await TherapistAssignment.find({ therapistId })
+    .select("specialty")
+    .lean();
+  const serviceIds = assignments
+    .map((a) => String(a.specialty || ""))
+    .filter((id) => mongoose.isValidObjectId(id));
+  if (!serviceIds.length) return false;
+  return Boolean(
+    await Service.exists({
+      _id: { $in: serviceIds },
+      isActive: true,
+      allowMultipleChildren: true,
+    })
+  );
+};
+
 const computeFreeSlots = async ({
   therapistId,
   childIds = [],
@@ -723,6 +743,7 @@ const computeFreeSlots = async ({
   step = SLOT_STEP,
   includeBooked = false,
   allowPast = false,
+  respectServiceMultiChild = true,
 }) => {
   const st = await loadScheduleSettings();
   const today = todayKey(st.tz);
@@ -748,7 +769,7 @@ const computeFreeSlots = async ({
   const dayStart = utcMidnight(date);
   const [year, month] = date.split("-").map(Number);
 
-  const [rules, rows] = await Promise.all([
+  const [rules, rows, allowMulti] = await Promise.all([
     TherapistAvailability.find({ therapistId, isActive: true }).lean(),
     Scheduling.aggregate([
       {
@@ -787,6 +808,7 @@ const computeFreeSlots = async ({
         $project: {
           _id: 0,
           mine: { $eq: ["$therapistId", therapistObjId] },
+          type: "$appointments.type",
           sessionType: "$appointments.sessionType",
           startTime: "$appointments.startTime",
           endTime: "$appointments.endTime",
@@ -794,15 +816,22 @@ const computeFreeSlots = async ({
         },
       },
     ]),
+    respectServiceMultiChild ? therapistAllowsMultipleChildren(therapistId) : Promise.resolve(false),
   ]);
 
-  const busy = [];
+  const therapistBusy = [];
+  const childBusy = [];
   for (const ap of rows) {
     if (INACTIVE_TYPES.includes(ap.sessionType)) continue;
+    const item = {
+      a: toMin(ap.startTime),
+      b: toMin(ap.endTime),
+      type: ap.type,
+      childrenCount: (ap.childIds || []).length,
+    };
     const hasChild = (ap.childIds || []).some((c) => children.includes(String(c)));
-    if (ap.mine || hasChild) {
-      busy.push({ a: toMin(ap.startTime), b: toMin(ap.endTime) });
-    }
+    if (ap.mine) therapistBusy.push(item);
+    if (hasChild) childBusy.push(item);
   }
 
   let nowMin = -1;
@@ -830,7 +859,16 @@ const computeFreeSlots = async ({
         if (a <= nowMin) continue;
         if (!insideClinic(a, b, st)) continue;
 
-        const isBusy = busy.some((x) => x.a < b && a < x.b);
+        const childClashes = childBusy.some((x) => x.a < b && a < x.b);
+        const exactShared = allowMulti
+          ? therapistBusy.find((x) => x.type !== "batch" && x.a === a && x.b === b)
+          : null;
+        const therapistClashes = therapistBusy.some((x) => {
+          if (!(x.a < b && a < x.b)) return false;
+          if (allowMulti && x.type !== "batch" && x.a === a && x.b === b) return false;
+          return true;
+        });
+        const isBusy = childClashes || therapistClashes;
         if (isBusy && !includeBooked) continue;
 
         seen.add(a);
@@ -838,6 +876,7 @@ const computeFreeSlots = async ({
           startTime: minutesToTime(a),
           endTime: minutesToTime(b),
           ...(includeBooked && { booked: isBusy }),
+          ...(exactShared && !isBusy ? { existingChildrenCount: exactShared.childrenCount } : {}),
         });
       }
     }
@@ -862,6 +901,7 @@ const freeSlotsForDate = ({ batch, therapistId, date, minutes }) =>
     minutes,
     minDate: dateKeyOf(batch.dateFrom),
     maxDate: dateKeyOf(batch.dateTo),
+    respectServiceMultiChild: false,
   });
   const ensureTherapistChildren = (assignment, childIds) =>
     TherapistAssignment.updateOne(
@@ -1006,6 +1046,94 @@ const childHasActiveSessions = async (childId, session = null) => {
     },
   }).session(session || null);
   return Boolean(exists);
+};
+
+const syncUpcomingPerMonthSessionsPackage = async (
+  childId,
+  newPackageId,
+  session = null
+) => {
+  const settings = await SystemSetting.findOne().select("timezone").lean();
+  const tz = settings?.timezone || "Asia/Karachi";
+  const now = new Date();
+  const parts = new Intl.DateTimeFormat("en-GB", {
+    timeZone: tz,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  }).formatToParts(now);
+  const p = Object.fromEntries(parts.map((x) => [x.type, x.value]));
+  const todayStr = `${p.year}-${p.month}-${p.day}`;
+  const curHour = p.hour === "24" ? "00" : p.hour;
+  const nowTimeStr = `${curHour}:${p.minute}`;
+  const todayUtc = utcMidnight(todayStr);
+
+  const childObjId = new mongoose.Types.ObjectId(childId);
+  const childIdStr = String(childId);
+  const nextPkgObjId =
+    newPackageId && mongoose.isValidObjectId(newPackageId)
+      ? new mongoose.Types.ObjectId(newPackageId)
+      : null;
+
+  const schedQuery = Scheduling.find({
+    appointments: {
+      $elemMatch: {
+        "children.childId": childObjId,
+        sessionType: { $nin: INACTIVE_TYPES },
+        date: { $gte: todayUtc },
+      },
+    },
+  });
+  if (session) schedQuery.session(session);
+  const schedDocs = await schedQuery;
+
+  let updatedSessionsCount = 0;
+
+  for (const doc of schedDocs) {
+    let docModified = false;
+
+    for (const appt of doc.appointments || []) {
+      if (INACTIVE_TYPES.includes(appt.sessionType)) continue;
+      if (["cancel", "postponed"].includes(appt.therapist_attendance)) continue;
+      if (!appt.date) continue;
+
+      const apptDateMs = new Date(appt.date).getTime();
+      const todayMs = todayUtc.getTime();
+      const isFutureOrNow =
+        apptDateMs > todayMs ||
+        (apptDateMs === todayMs && String(appt.startTime || "") >= nowTimeStr);
+      if (!isFutureOrNow) continue;
+
+      const apptChildren = Array.isArray(appt.children) ? appt.children : [];
+      let matchedChildPerMonth = false;
+
+      for (const entry of apptChildren) {
+        if (String(entry.childId) !== childIdStr) continue;
+        const effectiveFeeType = entry.feeType || appt.feeType;
+        if (effectiveFeeType !== "per-month") continue;
+
+        entry.packageId = nextPkgObjId;
+        matchedChildPerMonth = true;
+      }
+
+      if (matchedChildPerMonth) {
+        if (apptChildren.length === 1) {
+          appt.packageId = nextPkgObjId;
+        }
+        docModified = true;
+        updatedSessionsCount += 1;
+      }
+    }
+
+    if (docModified) {
+      await doc.save({ session: session || undefined });
+    }
+  }
+
+  return updatedSessionsCount;
 };
 const generateScheduleInvoiceNumber = async (session) => {
   const year = new Date().getFullYear();
@@ -3193,7 +3321,10 @@ const mapSession = (ap, { today, nowMin, therapistId, fallbackSpec }) => {
       childId: String(c.childId?._id || c.childId),
       fullName: c.childId?.fullName || "Child",
       attendance: c.attendance_status || "Pending",
+      feeType: c.feeType ?? ap.feeType ?? null,
+      fee: c.fee ?? ap.fee ?? null,
     })),
+    isMultiChild: (ap.children || []).length > 1,
     isPast,
     canCancel: isCustom && !isPast && !INACTIVE_TYPES.includes(ap.sessionType),
     canPostpone: isCustom && !isPast && !INACTIVE_TYPES.includes(ap.sessionType),
@@ -3318,7 +3449,10 @@ exports.getTherapistSchedule = async (req, res) => {
       ]),
     ]);
 
-    const upcoming = await fetchSection("upcoming", 1, assignments[0]?.specialty);
+    const [upcoming, allowMultipleChildren] = await Promise.all([
+      fetchSection("upcoming", 1, assignments[0]?.specialty),
+      therapistAllowsMultipleChildren(therapistId),
+    ]);
 
     return res.json({
       success: true,
@@ -3332,6 +3466,7 @@ exports.getTherapistSchedule = async (req, res) => {
           phone: therapist.phone,
           isActive: therapist.isActive,
           specialties: [...new Set(assignments.map((a) => a.specialty).filter(Boolean))],
+          allowMultipleChildren,
         },
         availability,
         upcomingTotal: countRows[0]?.n || 0,
@@ -3713,27 +3848,23 @@ exports.updateChild = async (req, res) => {
       updateFields.documents = newDocs;
     }
 
+    let packageChanged = false;
+    let nextPackageIdForSync = null;
+
     if (packageId !== undefined) {
       const oldPkgId = currentChild.packageId ? String(currentChild.packageId) : null;
       const newPkgId = packageId ? String(packageId) : null;
-      const isChangingPackage = oldPkgId && oldPkgId !== newPkgId;
-
-      if (isChangingPackage) {
-        const hasActive = await childHasActiveSessions(id);
-        if (hasActive) {
-          return res.status(409).json({
-            success: false,
-            message:
-              "Cannot change package while the child has active sessions. You can only edit/update the price.",
-          });
-        }
-      }
 
       const r = await resolvePackageAssignment(packageId, discountedPrice);
       if (r.error) {
         return res.status(r.status).json({ success: false, message: r.error });
       }
       Object.assign(updateFields, r.fields);
+
+      if (oldPkgId !== newPkgId) {
+        packageChanged = true;
+        nextPackageIdForSync = r.fields.packageId || null;
+      }
     }
 
     if (password) {
@@ -3775,6 +3906,14 @@ exports.updateChild = async (req, res) => {
     if (newDocs) {
       confirmDocuments(newDocs);
       destroyDocuments(removedDocuments(currentChild.documents, newDocs));
+    }
+
+    let updatedMonthlySessions = 0;
+    if (packageChanged) {
+      updatedMonthlySessions = await syncUpcomingPerMonthSessionsPackage(
+        child._id,
+        nextPackageIdForSync
+      );
     }
 
     if (isActive === false) {
@@ -3846,6 +3985,7 @@ exports.updateChild = async (req, res) => {
           : isActive === true
             ? "Child activated successfully."
             : "Child updated successfully.",
+      updatedMonthlySessions,
       data: child,
     });
   } catch (error) {
@@ -4179,7 +4319,7 @@ exports.getLeaveRequests = async (req, res) => {
     });
   }
 };
-const cancelSessionsForLeave = async (therapistId, startDate, endDate) => {
+const cancelSessionsForLeave = async (therapistId, startDate, endDate, actorId = null) => {
   const st = await loadScheduleSettings();
   const today = todayKey(st.tz);
   const nowMin = clockMinutes(st.tz);
@@ -4187,7 +4327,7 @@ const cancelSessionsForLeave = async (therapistId, startDate, endDate) => {
   const startKey = dateKeyOf(startDate);
   const from = startKey < today ? today : startKey;
   const to = dateKeyOf(endDate);
-  if (to < from) return { count: 0, childIds: [] };
+  if (to < from) return { count: 0, childIds: [], childCounts: new Map() };
 
   const schedules = await Scheduling.find({
     therapistId,
@@ -4197,7 +4337,8 @@ const cancelSessionsForLeave = async (therapistId, startDate, endDate) => {
   });
 
   let count = 0;
-  const childIds = new Set();
+  const childCounts = new Map();
+  const unpaidInvoiceTasks = [];
 
   for (const sc of schedules) {
     let changed = false;
@@ -4209,14 +4350,33 @@ const cancelSessionsForLeave = async (therapistId, startDate, endDate) => {
       if (date === today && toMin(ap.endTime) <= nowMin) continue;
       ap.sessionType = "cancel";
       ap.therapist_attendance = "cancel";
-      (ap.children || []).forEach((c) => childIds.add(String(c.childId)));
+      for (const c of ap.children || []) {
+        const cid = String(c.childId);
+        childCounts.set(cid, (childCounts.get(cid) || 0) + 1);
+        unpaidInvoiceTasks.push({ sc, appointmentId: ap._id, childId: cid });
+      }
       count++;
       changed = true;
     }
     if (changed) await sc.save();
   }
 
-  return { count, childIds: [...childIds] };
+  for (const task of unpaidInvoiceTasks) {
+    try {
+      await handlePerSessionAttendanceInvoice({
+        scheduleDoc: task.sc,
+        appointmentId: task.appointmentId,
+        childId: task.childId,
+        attendanceStatus: "Pending",
+        actorId,
+        forceCancelUnpaid: true,
+      });
+    } catch (e) {
+      console.error("cancelSessionsForLeave invoice cleanup:", e?.message);
+    }
+  }
+
+  return { count, childIds: [...childCounts.keys()], childCounts };
 };
 exports.approveLeaveRequest = async (req, res) => {
   try {
@@ -4245,26 +4405,34 @@ exports.approveLeaveRequest = async (req, res) => {
     leaveRequest.rejectionReason = "";
 
     await leaveRequest.save();
-    let cancelled = { count: 0, childIds: [] };
+    let cancelled = { count: 0, childIds: [], childCounts: new Map() };
     if (leaveRequest.role === "Therapist") {
       cancelled = await cancelSessionsForLeave(
         leaveRequest.applicantId,
         leaveRequest.startDate,
         leaveRequest.endDate,
+        adminId,
       );
-      const childMessage = cancelled.count > 0
-      ? `Your ${cancelled.count} upcoming session(s) have been cancelled because the therapist is on leave.`
-      : "";
-      if (cancelled.childIds.length && childMessage) {
-        await sendNotifications({
-          title: "Session Cancelled",
-          message: childMessage,
-          type: "Appointment",
-          audience: "users",
-          users: cancelled.childIds,
-          createdBy: adminId,
-          sendPush: true,
-        });
+      if (cancelled.childCounts && cancelled.childCounts.size > 0) {
+        const byCount = new Map();
+        for (const [cid, cnt] of cancelled.childCounts.entries()) {
+          if (!byCount.has(cnt)) byCount.set(cnt, []);
+          byCount.get(cnt).push(cid);
+        }
+        for (const [cnt, users] of byCount.entries()) {
+          await sendNotifications({
+            title: "Session Cancelled",
+            message:
+              cnt === 1
+                ? "Your upcoming session has been cancelled because the therapist is on leave."
+                : `Your ${cnt} upcoming sessions have been cancelled because the therapist is on leave.`,
+            type: "Appointment",
+            audience: "users",
+            users,
+            createdBy: adminId,
+            sendPush: true,
+          });
+        }
       }
     }
     const message = cancelled.count > 0
@@ -4474,6 +4642,7 @@ exports.getAdminFeedbackManagement = async (req, res) => {
       {
         appointmentId: 1,
         therapistId: 1,
+        childId: 1,
         rating: 1,
         notes: 1,
         replies: 1,
@@ -4482,20 +4651,21 @@ exports.getAdminFeedbackManagement = async (req, res) => {
       },
     )
       .populate("therapistId", "fullName email role")
+      .populate("childId", "fullName")
       .lean()
       .sort({ createdAt: -1 });
 
     // =========================================================
-    // 3. CREATE FEEDBACK MAP
+    // 3. CREATE FEEDBACK MAP (KEYED BY appointmentId + childId)
     // =========================================================
 
     const feedbackMap = new Map();
 
     for (const feedback of feedbacks) {
       if (!feedback.appointmentId) continue;
-
+      const cid = String(feedback.childId?._id || feedback.childId || "");
       feedbackMap.set(
-        feedback.appointmentId.toString(),
+        `${feedback.appointmentId.toString()}_${cid}`,
         feedback,
       );
     }
@@ -4540,8 +4710,8 @@ exports.getAdminFeedbackManagement = async (req, res) => {
 
     for (const schedule of schedules) {
       for (const appointment of schedule.appointments || []) {
-        // Don't ask feedback for cancelled appointments
-        if (appointment.sessionType === "cancel") {
+        // Don't ask feedback for cancelled or postponed appointments
+        if (INACTIVE_TYPES.includes(appointment.sessionType)) {
           continue;
         }
 
@@ -4562,42 +4732,29 @@ exports.getAdminFeedbackManagement = async (req, res) => {
           continue;
         }
 
-        // -----------------------------------------------------
-        // Check feedback
-        // -----------------------------------------------------
+        // Check feedback per child (multi-child safe)
+        const apChildren = appointment.children || [];
+        for (const childEntry of apChildren) {
+          const cid = String(childEntry.childId?._id || childEntry.childId || "");
+          if (!cid) continue;
 
-        const feedback = feedbackMap.get(
-          appointment._id.toString(),
-        );
+          const feedback = feedbackMap.get(
+            `${appointment._id.toString()}_${cid}`,
+          );
+          if (feedback) continue;
 
-        // Feedback already exists
-        if (feedback) {
-          continue;
+          pendingFeedback.push({
+            appointmentId: appointment._id,
+            therapistId: schedule.therapistId,
+            childId: childEntry.childId,
+            session: {
+              date: appointment.date,
+              startTime: appointment.startTime,
+              endTime: appointment.endTime,
+              attendanceStatus: childEntry.attendance_status || null,
+            },
+          });
         }
-
-        // -----------------------------------------------------
-        // KEEP YOUR EXISTING FRONTEND STRUCTURE
-        // -----------------------------------------------------
-
-        pendingFeedback.push({
-          appointmentId: appointment._id,
-
-          therapistId: schedule.therapistId,
-
-          childId: appointment.children?.length > 0
-            ? appointment.children[0].childId
-            : null,
-
-          session: {
-            date: appointment.date,
-            startTime: appointment.startTime,
-            endTime: appointment.endTime,
-
-            attendanceStatus: appointment.children?.length > 0
-              ? appointment.children[0].attendance_status
-              : null,
-          },
-        });
       }
     }
 
@@ -4751,6 +4908,12 @@ exports.getFeedbackReplies = async (req, res) => {
       appt = schedule?.appointments?.[0] || null;
     }
 
+    const childEntryForFeedback = appt
+      ? (appt.children || []).find(
+          (c) => String(c.childId) === String(feedback.childId)
+        )
+      : null;
+
     return res.status(200).json({
       success: true,
       data: {
@@ -4759,7 +4922,7 @@ exports.getFeedbackReplies = async (req, res) => {
         startTime: appt?.startTime || null,
         endTime: appt?.endTime || null,
         appointmentDate: appt?.date || null,
-        attendanceStatus: appt?.attendance_status || null,
+        attendanceStatus: childEntryForFeedback?.attendance_status || null,
         replies: (feedback.replies || []).map((r) => ({
           _id: r._id,
           message: r.message,
@@ -7607,6 +7770,8 @@ exports.getChildSchedule = async (req, res) => {
           therapistId: therapistKey,
           therapistName: sc.therapistId?.fullName || "Therapist",
           attendance: mine.attendance_status || "Pending",
+          childrenCount: (ap.children || []).length,
+          isMultiChild: (ap.children || []).length > 1,
           isPast,
           canCancel: isCustom && !isPast && !INACTIVE_TYPES.includes(sessionType),
           canPostpone: isCustom && !isPast && !INACTIVE_TYPES.includes(sessionType),
@@ -7762,11 +7927,31 @@ exports.getSessions = async (req, res) => {
       .select("therapistId specialty")
       .lean();
     const specialtyMap = new Map();
+    const allSpecIds = new Set();
 
     for (const assignment of therapistAssignments) {
       const id = String(assignment.therapistId);
-      if (!specialtyMap.has(id) && assignment.specialty) {
-        specialtyMap.set(id, assignment.specialty);
+      if (assignment.specialty) {
+        if (!specialtyMap.has(id)) specialtyMap.set(id, assignment.specialty);
+        if (mongoose.isValidObjectId(assignment.specialty)) {
+          allSpecIds.add(String(assignment.specialty));
+        }
+      }
+    }
+    const multiSvcs = allSpecIds.size
+      ? await Service.find({
+          _id: { $in: [...allSpecIds] },
+          isActive: true,
+          allowMultipleChildren: true,
+        })
+          .select("_id")
+          .lean()
+      : [];
+    const multiSvcSet = new Set(multiSvcs.map((s) => String(s._id)));
+    const multiTherapistSet = new Set();
+    for (const assignment of therapistAssignments) {
+      if (multiSvcSet.has(String(assignment.specialty || ""))) {
+        multiTherapistSet.add(String(assignment.therapistId));
       }
     }
 
@@ -7793,6 +7978,8 @@ exports.getSessions = async (req, res) => {
           childId: String(c.childId?._id || c.childId),
           fullName: c.childId?.fullName || "Child",
           attendance: c.attendance_status || "Pending",
+          feeType: c.feeType ?? ap.feeType ?? null,
+          fee: c.fee ?? ap.fee ?? null,
         }));
 
         const batchName = isCustom ? null : ap.batchId?.batchName || "Batch Session";
@@ -7818,6 +8005,8 @@ exports.getSessions = async (req, res) => {
                       : ap.batchAssignmentId?.speciality || null,
           therapistId,
           therapistName,
+          allowMultipleChildren: multiTherapistSet.has(therapistId),
+          isMultiChild: children.length > 1,
           children,
           isPast,
           canCancel: isCustom && !isPast && !INACTIVE_TYPES.includes(sessionType),
@@ -7898,8 +8087,12 @@ exports.getChildCustomSlotOptions = async (req, res) => {
     const minutes = Number(req.body.sessionMinutes);
     const step = resolveSlotStep(req.body.slotGap, minutes);
     const allowPast = Boolean(req.body.allowPast);
-    console.log(allowPast);
-    if (!mongoose.isValidObjectId(childId)) {
+    const rawChildIds = Array.isArray(req.body.childIds) && req.body.childIds.length
+      ? req.body.childIds
+      : [childId];
+    const targetChildIds = [...new Set(rawChildIds.map(String))];
+
+    if (!targetChildIds.length || targetChildIds.some((id) => !mongoose.isValidObjectId(id))) {
       return res.status(404).json({ success: false, message: "Child not found." });
     }
     if (!mongoose.isValidObjectId(therapistId)) {
@@ -7912,11 +8105,21 @@ exports.getChildCustomSlotOptions = async (req, res) => {
       });
     }
 
-    const [child, r] = await Promise.all([
-      loadChild(childId),
+    if (targetChildIds.length > 1) {
+      const allowMulti = await therapistAllowsMultipleChildren(therapistId);
+      if (!allowMulti) {
+        return res.status(400).json({
+          success: false,
+          message: "This therapist's service only allows 1 child per session.",
+        });
+      }
+    }
+
+    const [childrenCount, r] = await Promise.all([
+      User.countDocuments({ _id: { $in: targetChildIds }, role: "Child" }),
       computeFreeSlots({
         therapistId,
-        childIds: [childId],
+        childIds: targetChildIds,
         date,
         minutes,
         step,
@@ -7925,7 +8128,9 @@ exports.getChildCustomSlotOptions = async (req, res) => {
       }),
     ]);
 
-    if (!child) return res.status(404).json({ success: false, message: "Child not found." });
+    if (childrenCount !== targetChildIds.length) {
+      return res.status(404).json({ success: false, message: "One or more selected children were not found." });
+    }
     if (r.error) return res.status(400).json({ success: false, message: r.error });
 
     return res.json({ success: true, data: { slots: r.slots, reason: r.reason, onLeave: !!r.onLeave } });
@@ -8129,38 +8334,72 @@ exports.createChildCustomAppointment = async (req, res) => {
         }
       );
 
-      // Atomically check therapist availability and insert
-      const result = await Scheduling.updateOne(
-        {
-          therapistId: therapistObjectId,
-          year,
-          month,
-          appointments: {
-            $not: {
+      // Atomically check therapist availability and insert (or merge if service allows multiple children)
+      const allowMulti = await therapistAllowsMultipleChildren(therapistId);
+      let merged = false;
+      if (allowMulti) {
+        const mergeRes = await Scheduling.updateOne(
+          {
+            therapistId: therapistObjectId,
+            year,
+            month,
+            appointments: {
               $elemMatch: {
                 date: d,
+                startTime,
+                endTime,
+                type: { $ne: "batch" },
                 sessionType: { $nin: INACTIVE_TYPES },
-                startTime: { $lt: endTime },
-                endTime: { $gt: startTime },
+                "children.childId": { $ne: childObjectId },
               },
             },
           },
-        },
-        {
-          $push: {
-            appointments: newAppointment,
+          {
+            $push: {
+              "appointments.$.children": {
+                childId: childObjectId,
+                attendance_status: "Pending",
+              },
+            },
           },
-        },
-        { session }
-      );
+          { session }
+        );
+        if (mergeRes.modifiedCount === 1) merged = true;
+      }
 
-      console.log("THERAPIST BOOKING UPDATE:", {
-        matchedCount: result.matchedCount,
-        modifiedCount: result.modifiedCount,
-      });
+      if (!merged) {
+        const result = await Scheduling.updateOne(
+          {
+            therapistId: therapistObjectId,
+            year,
+            month,
+            appointments: {
+              $not: {
+                $elemMatch: {
+                  date: d,
+                  sessionType: { $nin: INACTIVE_TYPES },
+                  startTime: { $lt: endTime },
+                  endTime: { $gt: startTime },
+                },
+              },
+            },
+          },
+          {
+            $push: {
+              appointments: newAppointment,
+            },
+          },
+          { session }
+        );
 
-      if (result.modifiedCount !== 1) {
-        throw new Error("THERAPIST_TIME_CONFLICT");
+        console.log("THERAPIST BOOKING UPDATE:", {
+          matchedCount: result.matchedCount,
+          modifiedCount: result.modifiedCount,
+        });
+
+        if (result.modifiedCount !== 1) {
+          throw new Error("THERAPIST_TIME_CONFLICT");
+        }
       }
 
       console.log("========== BOOKING TRANSACTION SUCCESS ==========");
@@ -8235,6 +8474,7 @@ exports.createChildCustomAppointment = async (req, res) => {
 exports.deleteChildCustomAppointment = async (req, res) => {
   try {
     const { childId, appointmentId } = req.params;
+    const scope = String(req.query.scope || req.body?.scope || "single").toLowerCase();
 
     if (!mongoose.isValidObjectId(childId) || !mongoose.isValidObjectId(appointmentId)) {
       return res.status(400).json({ success: false, message: "Invalid id." });
@@ -8257,14 +8497,8 @@ exports.deleteChildCustomAppointment = async (req, res) => {
     if (date < today || (date === today && toMin(ap.endTime) <= clockMinutes(st.tz))) {
       return res.status(400).json({
         success: false,
-        message: "Past appointments can't be cancelled.",
+        message: "Past appointments can't be deleted.",
       });
-    }
-
-    if ((ap.children || []).length > 1) {
-      ap.children = ap.children.filter((c) => String(c.childId) !== String(childId));
-    } else {
-      doc.appointments.pull(ap._id);
     }
 
     if (INACTIVE_TYPES.includes(ap.sessionType)) {
@@ -8273,36 +8507,59 @@ exports.deleteChildCustomAppointment = async (req, res) => {
         message: "Cancelled or postponed appointments can't be deleted.",
       });
     }
-    const invCheck = await checkSessionInvoiceBeforeChange(childId, appointmentId);
-    if (!invCheck.ok) {
-      return res.status(invCheck.status).json({ success: false, message: invCheck.error });
+
+    const removeAll = scope === "all" || (ap.children || []).length <= 1;
+    const affectedChildIds = removeAll
+      ? (ap.children || []).map((c) => String(c.childId))
+      : [String(childId)];
+
+    const unpaidIds = [];
+    for (const cid of affectedChildIds) {
+      const invCheck = await checkSessionInvoiceBeforeChange(cid, appointmentId);
+      if (!invCheck.ok) {
+        return res.status(invCheck.status).json({ success: false, message: invCheck.error });
+      }
+      if (invCheck.unpaidInvoiceId) unpaidIds.push(invCheck.unpaidInvoiceId);
     }
+
+    if (removeAll) {
+      doc.appointments.pull(ap._id);
+    } else {
+      ap.children = ap.children.filter((c) => String(c.childId) !== String(childId));
+    }
+
     await doc.save();
-    await cancelUnpaidSessionInvoice(invCheck.unpaidInvoiceId, "Appointment deleted.", req.user?.id);
-    const otherAppointment = await Scheduling.exists({
-      therapistId: doc.therapistId,
-      "appointments.children.childId": new mongoose.Types.ObjectId(childId),
-    });
-    const otherBatchAssignment = await BatchAssignment.exists({
-      therapistId: doc.therapistId,
-      childIds: new mongoose.Types.ObjectId(childId),
-    });
-    if (!otherAppointment && !otherBatchAssignment) {
-      await TherapistAssignment.updateMany(
-        { therapistId: doc.therapistId },
-        {
-          $pull: {
-            childIds: new mongoose.Types.ObjectId(childId),
-          },
-        }
-      );
+    for (const invId of unpaidIds) {
+      await cancelUnpaidSessionInvoice(invId, "Appointment deleted.", req.user?.id);
     }
-    return res.json({ success: true, message: "Appointment cancelled." });
+
+    for (const cid of affectedChildIds) {
+      const cidObj = new mongoose.Types.ObjectId(cid);
+      const otherAppointment = await Scheduling.exists({
+        therapistId: doc.therapistId,
+        "appointments.children.childId": cidObj,
+      });
+      const otherBatchAssignment = await BatchAssignment.exists({
+        therapistId: doc.therapistId,
+        childIds: cidObj,
+      });
+      if (!otherAppointment && !otherBatchAssignment) {
+        await TherapistAssignment.updateMany(
+          { therapistId: doc.therapistId },
+          { $pull: { childIds: cidObj } }
+        );
+      }
+    }
+
+    return res.json({
+      success: true,
+      message: removeAll ? "Appointment deleted." : "Child removed from shared appointment.",
+    });
   } catch (error) {
     console.error("deleteChildCustomAppointment:", error);
     return res.status(500).json({
       success: false,
-      message: "Failed to cancel appointment.",
+      message: "Failed to delete appointment.",
       error: error.message,
     });
   }
@@ -8323,13 +8580,19 @@ exports.bulkDeleteAppointments = async (req, res) => {
     for (const it of raw) {
       const appointmentId = String(it?.appointmentId || "");
       const childId = it?.childId ? String(it.childId) : null;
+      const scope = String(it?.scope || (childId ? "single" : "all")).toLowerCase();
       if (
         !mongoose.isValidObjectId(appointmentId) ||
         (childId && !mongoose.isValidObjectId(childId))
       ) {
         return res.status(400).json({ success: false, message: "Invalid id." });
       }
-      byAppointment.set(appointmentId, { appointmentId, childId });
+      if (!byAppointment.has(appointmentId)) byAppointment.set(appointmentId, []);
+      const list = byAppointment.get(appointmentId);
+      const dupKey = scope === "all" ? "ALL" : childId;
+      if (!list.some((x) => (x.scope === "all" ? "ALL" : x.childId) === dupKey)) {
+        list.push({ appointmentId, childId, scope });
+      }
     }
 
     const st = await loadScheduleSettings();
@@ -8354,8 +8617,8 @@ exports.bulkDeleteAppointments = async (req, res) => {
 
       for (const ap of [...doc.appointments]) {
         const id = String(ap._id);
-        const item = byAppointment.get(id);
-        if (!item) continue;
+        const reqItems = byAppointment.get(id);
+        if (!reqItems || !reqItems.length) continue;
         found.add(id);
 
         if (!BULK_DELETE_TYPES.includes(ap.type)) {
@@ -8378,20 +8641,47 @@ exports.bulkDeleteAppointments = async (req, res) => {
           continue;
         }
 
-        const kids = ap.children || [];
+        const deleteWhole = reqItems.some((x) => x.scope === "all" || !x.childId);
+        if (deleteWhole) {
+          const kids = ap.children || [];
+          let blocked = false;
+          const unpaidIds = [];
+          for (const k of kids) {
+            const invCheck = await checkSessionInvoiceBeforeChange(String(k.childId), id);
+            if (!invCheck.ok) {
+              skipped.push({ appointmentId: id, reason: invCheck.error });
+              blocked = true;
+              break;
+            }
+            if (invCheck.unpaidInvoiceId) unpaidIds.push(invCheck.unpaidInvoiceId);
+          }
+          if (blocked) continue;
+          for (const invId of unpaidIds) {
+            await cancelUnpaidSessionInvoice(invId, "Appointment deleted.", req.user?.id);
+          }
+          for (const k of kids) {
+            const cid = String(k.childId);
+            cleanup.set(`${doc.therapistId}:${cid}`, { therapistId: doc.therapistId, childId: cid });
+          }
+          doc.appointments.pull(ap._id);
+          changed = true;
+          deleted.push(id);
+          continue;
+        }
 
-        if (item.childId) {
+        for (const item of reqItems) {
+          const kids = ap.children || [];
+          if (!kids.some((c) => String(c.childId) === item.childId)) {
+            skipped.push({ appointmentId: id, childId: item.childId, reason: "Child is not in this appointment." });
+            continue;
+          }
           const invCheck = await checkSessionInvoiceBeforeChange(item.childId, id);
           if (!invCheck.ok) {
-            skipped.push({ appointmentId: id, reason: invCheck.error });
+            skipped.push({ appointmentId: id, childId: item.childId, reason: invCheck.error });
             continue;
           }
           if (invCheck.unpaidInvoiceId) {
             await cancelUnpaidSessionInvoice(invCheck.unpaidInvoiceId, "Appointment deleted.", req.user?.id);
-          }
-          if (!kids.some((c) => String(c.childId) === item.childId)) {
-            skipped.push({ appointmentId: id, reason: "Child is not in this appointment." });
-            continue;
           }
           if (kids.length > 1) {
             ap.children = kids.filter((c) => String(c.childId) !== item.childId);
@@ -8402,15 +8692,9 @@ exports.bulkDeleteAppointments = async (req, res) => {
             therapistId: doc.therapistId,
             childId: item.childId,
           });
-        } else if (kids.length === 0) {
-          doc.appointments.pull(ap._id);
-        } else {
-          skipped.push({ appointmentId: id, reason: "Child id is required." });
-          continue;
+          changed = true;
+          deleted.push(id);
         }
-
-        changed = true;
-        deleted.push(id);
       }
 
       for (const ap of [...doc.appointments]) {
@@ -8720,7 +9004,12 @@ exports.deletePackage = async (req, res) => {
 
     const [assignedChildren, linkedAppointment] = await Promise.all([
       User.countDocuments({ role: "Child", packageId: pkgObjectId }),
-      Scheduling.exists({ "appointments.packageId": pkgObjectId }),
+      Scheduling.exists({
+        $or: [
+          { "appointments.packageId": pkgObjectId },
+          { "appointments.children.packageId": pkgObjectId },
+        ],
+      }),
     ]);
 
     if (assignedChildren > 0) {
@@ -8769,6 +9058,7 @@ exports.getAvailableServices = async (req, res) => {
         label: s.label,
         color: s.color,
         bg: s.bg,
+        allowMultipleChildren: Boolean(s.allowMultipleChildren),
       })),
     });
   } catch (error) {
@@ -8785,6 +9075,7 @@ const shapeService = (s) => ({
   label: s.label,
   color: s.color,
   bg: s.bg,
+  allowMultipleChildren: Boolean(s.allowMultipleChildren),
   isActive: s.isActive,
 });
 
@@ -8844,14 +9135,19 @@ exports.getServices = async (req, res) => {
 exports.createService = async (req, res) => {
   try {
     const label = String(req.body.label || "").trim();
-    const { color, bg } = req.body;
+    const { color, bg, allowMultipleChildren } = req.body;
 
     if (!label) return res.status(400).json({ success: false, message: "Service name is required." });
     if (!HEX.test(color || "") || !HEX.test(bg || "")) {
       return res.status(400).json({ success: false, message: "Valid colors are required." });
     }
 
-    const created = await Service.create({ label, color, bg });
+    const created = await Service.create({
+      label,
+      color,
+      bg,
+      allowMultipleChildren: Boolean(allowMultipleChildren),
+    });
     return res.status(201).json({ success: true, data: shapeService(created) });
   } catch (error) {
     if (error.code === 11000) {
@@ -8870,7 +9166,7 @@ exports.updateService = async (req, res) => {
     const doc = await Service.findById(req.params.id);
     if (!doc) return res.status(404).json({ success: false, message: "Service not found." });
 
-    const { label, color, bg, isActive } = req.body;
+    const { label, color, bg, isActive, allowMultipleChildren } = req.body;
 
     if (label !== undefined) {
       if (!String(label).trim()) {
@@ -8887,6 +9183,7 @@ exports.updateService = async (req, res) => {
       doc.bg = bg;
     }
     if (isActive !== undefined) doc.isActive = !!isActive;
+    if (allowMultipleChildren !== undefined) doc.allowMultipleChildren = Boolean(allowMultipleChildren);
 
     await doc.save();
     return res.status(200).json({ success: true, data: shapeService(doc) });
@@ -9049,7 +9346,7 @@ exports.updateSettings = async (req, res) => {
 };
 exports.sendFeedbackReminderNotification = async (req, res) => {
   try {
-    const { appointmentId } = req.body;
+    const { appointmentId, childId } = req.body;
 
     if (!appointmentId) {
       return res.status(400).json({
@@ -9088,11 +9385,15 @@ exports.sendFeedbackReminderNotification = async (req, res) => {
       recipientUserIds.push(String(therapist._id));
     }
 
-    (appointment.children || []).forEach((child) => {
-      if (child.childId?._id) {
-        recipientUserIds.push(String(child.childId._id));
-      }
-    });
+    if (childId && mongoose.isValidObjectId(childId)) {
+      recipientUserIds.push(String(childId));
+    } else {
+      (appointment.children || []).forEach((child) => {
+        if (child.childId?._id) {
+          recipientUserIds.push(String(child.childId._id));
+        }
+      });
+    }
 
     const uniqueRecipients = [...new Set(recipientUserIds)];
 
@@ -9202,26 +9503,22 @@ const cancelUnpaidSessionInvoice = async (invoiceId, reason, actorId = null) => 
     }
   );
 };
-const loadCustomAppointment = async (childId, appointmentId) => {
-  if (!mongoose.isValidObjectId(childId) || !mongoose.isValidObjectId(appointmentId)) {
+const loadCustomAppointment = async (childId, appointmentId, scope = "single") => {
+  const isAll = String(scope || "single").toLowerCase() === "all";
+  if (!mongoose.isValidObjectId(appointmentId) || (!isAll && !mongoose.isValidObjectId(childId))) {
     return { status: 400, error: "Invalid id." };
   }
-  
 
-  const doc = await Scheduling.findOne({
-    appointments: {
-      $elemMatch: { _id: appointmentId, type: "custom", "children.childId": childId },
-    },
-  });
+  const elemMatch = { _id: appointmentId, type: "custom" };
+  if (!isAll && childId) elemMatch["children.childId"] = childId;
+
+  const doc = await Scheduling.findOne({ appointments: { $elemMatch: elemMatch } });
   const ap = doc?.appointments.id(appointmentId);
   if (!ap) return { status: 404, error: "Appointment not found." };
- 
+
   if (INACTIVE_TYPES.includes(ap.sessionType)) {
     return { status: 400, error: "This appointment was already cancelled or postponed." };
   }
-  const invCheck = await checkSessionInvoiceBeforeChange(childId, appointmentId);
-  if (!invCheck.ok) return { status: invCheck.status, error: invCheck.error };
-  return { doc, ap, unpaidInvoiceId: invCheck.unpaidInvoiceId || null };
 
   const st = await loadScheduleSettings();
   const today = todayKey(st.tz);
@@ -9229,12 +9526,34 @@ const loadCustomAppointment = async (childId, appointmentId) => {
   if (date < today || (date === today && toMin(ap.endTime) <= clockMinutes(st.tz))) {
     return { status: 400, error: "Past appointments can't be changed." };
   }
- 
-  return { doc, ap };
+
+  const targetChildIds = isAll
+    ? (ap.children || []).map((c) => String(c.childId))
+    : [String(childId)];
+
+  const unpaidInvoiceIds = [];
+  for (const cid of targetChildIds) {
+    const invCheck = await checkSessionInvoiceBeforeChange(cid, appointmentId);
+    if (!invCheck.ok) return { status: invCheck.status, error: invCheck.error };
+    if (invCheck.unpaidInvoiceId) unpaidInvoiceIds.push(invCheck.unpaidInvoiceId);
+  }
+
+  return {
+    doc,
+    ap,
+    unpaidInvoiceId: unpaidInvoiceIds[0] || null,
+    unpaidInvoiceIds,
+    targetChildIds,
+  };
 };
-const loadCustomBusy = async ({ therapistId, childId, from, to }) => {
+const loadCustomBusy = async ({ therapistId, childId, childIds = [], from, to }) => {
   const tObj = new mongoose.Types.ObjectId(String(therapistId));
-  const cObj = new mongoose.Types.ObjectId(String(childId));
+  const targetIds = [
+    ...new Set(
+      (Array.isArray(childIds) && childIds.length ? childIds : childId ? [childId] : []).map(String)
+    ),
+  ];
+  const cObjs = targetIds.map((id) => new mongoose.Types.ObjectId(id));
   const [fy] = from.split("-").map(Number);
   const [ty] = to.split("-").map(Number);
   const gte = utcMidnight(from);
@@ -9245,7 +9564,9 @@ const loadCustomBusy = async ({ therapistId, childId, from, to }) => {
       $match: {
         $or: [
           { therapistId: tObj, year: { $gte: fy, $lte: ty } },
-          { appointments: { $elemMatch: { date: { $gte: gte, $lte: lte }, "children.childId": cObj } } },
+          ...(cObjs.length
+            ? [{ appointments: { $elemMatch: { date: { $gte: gte, $lte: lte }, "children.childId": { $in: cObjs } } } }]
+            : []),
         ],
       },
     },
@@ -9260,6 +9581,7 @@ const loadCustomBusy = async ({ therapistId, childId, from, to }) => {
       $project: {
         _id: 0,
         mine: { $eq: ["$therapistId", tObj] },
+        type: "$appointments.type",
         date: "$appointments.date",
         startTime: "$appointments.startTime",
         endTime: "$appointments.endTime",
@@ -9270,20 +9592,35 @@ const loadCustomBusy = async ({ therapistId, childId, from, to }) => {
 
   const therapist = [];
   const child = [];
+  const byChild = new Map();
+  for (const cid of targetIds) byChild.set(cid, []);
+
   for (const r of rows) {
-    const item = { date: dateKeyOf(r.date), a: toMin(r.startTime), b: toMin(r.endTime) };
+    const item = { date: dateKeyOf(r.date), a: toMin(r.startTime), b: toMin(r.endTime), type: r.type };
     if (r.mine) therapist.push(item);
-    if ((r.childIds || []).some((id) => String(id) === String(childId))) child.push(item);
+    const apCids = (r.childIds || []).map(String);
+    let hitAny = false;
+    for (const cid of targetIds) {
+      if (apCids.includes(cid)) {
+        byChild.get(cid).push(item);
+        hitAny = true;
+      }
+    }
+    if (hitAny) child.push(item);
   }
-  return { therapist, child };
+  return { therapist, child, byChild };
 };
 const analyzeCustomPlan = async (childId, body) => {
   const { therapistId } = body;
   const allowPast = Boolean(body.allowPast);
   const minutes = Number(body.sessionMinutes);
   const sessions = Array.isArray(body.sessions) ? body.sessions : [];
+  const rawChildIds = Array.isArray(body.childIds) && body.childIds.length ? body.childIds : [childId];
+  const targetChildIds = [...new Set(rawChildIds.map(String))];
 
-  if (!mongoose.isValidObjectId(childId)) return { status: 404, error: "Child not found." };
+  if (!targetChildIds.length || targetChildIds.some((id) => !mongoose.isValidObjectId(id))) {
+    return { status: 404, error: "Child not found." };
+  }
   if (!mongoose.isValidObjectId(therapistId)) return { status: 400, error: "Select a therapist." };
   if (!SESSION_TIMES.includes(minutes)) {
     return { status: 400, error: "Session time must be 30, 45, 60, 90 or 120 minutes." };
@@ -9330,15 +9667,23 @@ const analyzeCustomPlan = async (childId, body) => {
   const from = dates[0];
   const to = dates[dates.length - 1];
 
-  const [child, therapist, rules, busy, leaves] = await Promise.all([
-    loadChild(childId),
+  const [childrenDocs, therapist, rules, busy, leaves, allowMulti] = await Promise.all([
+    User.find({ _id: { $in: targetChildIds }, role: "Child" }, "fullName").lean(),
     User.findOne({ _id: therapistId, role: "Therapist" }, "fullName").lean(),
     TherapistAvailability.find({ therapistId, isActive: true }).lean(),
-    loadCustomBusy({ therapistId, childId, from, to }),
+    loadCustomBusy({ therapistId, childIds: targetChildIds, from, to }),
     loadTherapistLeaves(therapistId, from, to),
+    therapistAllowsMultipleChildren(therapistId),
   ]);
-  if (!child) return { status: 404, error: "Child not found." };
+  if (childrenDocs.length !== targetChildIds.length) {
+    return { status: 404, error: "One or more selected children were not found." };
+  }
   if (!therapist) return { status: 404, error: "Therapist not found." };
+  if (targetChildIds.length > 1 && !allowMulti) {
+    return { status: 400, error: "This therapist's service only allows 1 child per session." };
+  }
+
+  const childNameById = new Map(childrenDocs.map((c) => [String(c._id), c.fullName || "Child"]));
 
   const conflicts = [];
   for (const s of planned) {
@@ -9359,11 +9704,21 @@ const analyzeCustomPlan = async (childId, body) => {
       reasons.push(`${therapist.fullName} is not available at this time.`);
     }
 
-    const tHit = findHit(busy.therapist, s.date, a, b);
+    const tHit = busy.therapist.find(
+      (x) =>
+        x.date === s.date &&
+        x.a < b &&
+        a < x.b &&
+        !(allowMulti && x.type !== "batch" && x.a === a && x.b === b)
+    );
     if (tHit) reasons.push(`${therapist.fullName} already has a session at ${rangeLabel(tHit)}.`);
 
-    const cHit = findHit(busy.child, s.date, a, b);
-    if (cHit) reasons.push(`${child.fullName} already has a session at ${rangeLabel(cHit)}.`);
+    for (const cid of targetChildIds) {
+      const cHit = findHit(busy.byChild.get(cid) || [], s.date, a, b);
+      if (cHit) {
+        reasons.push(`${childNameById.get(cid) || "Child"} already has a session at ${rangeLabel(cHit)}.`);
+      }
+    }
 
     if (reasons.length) conflicts.push({ ...s, reasons });
   }
@@ -9371,7 +9726,7 @@ const analyzeCustomPlan = async (childId, body) => {
   planned.sort((x, y) => (x.date === y.date ? x.startTime.localeCompare(y.startTime) : x.date.localeCompare(y.date)));
   conflicts.sort((x, y) => (x.date === y.date ? x.startTime.localeCompare(y.startTime) : x.date.localeCompare(y.date)));
 
-  return { minutes, sessions: planned, conflicts };
+  return { minutes, sessions: planned, conflicts, targetChildIds, allowMulti };
 };
 exports.getChildCustomWeekOptions = async (req, res) => {
   try {
@@ -9380,8 +9735,10 @@ exports.getChildCustomWeekOptions = async (req, res) => {
     const minutes = Number(req.body.sessionMinutes);
     const step = resolveSlotStep(req.body.slotGap, minutes);
     const allowPast = Boolean(req.body.allowPast);
+    const rawChildIds = Array.isArray(req.body.childIds) && req.body.childIds.length ? req.body.childIds : [childId];
+    const targetChildIds = [...new Set(rawChildIds.map(String))];
 
-    if (!mongoose.isValidObjectId(childId)) {
+    if (!targetChildIds.length || targetChildIds.some((id) => !mongoose.isValidObjectId(id))) {
       return res.status(404).json({ success: false, message: "Child not found." });
     }
     if (!mongoose.isValidObjectId(therapistId)) {
@@ -9401,15 +9758,24 @@ exports.getChildCustomWeekOptions = async (req, res) => {
     const rangeError = checkCustomRange(startDate, endDate, today, allowPast);
     if (rangeError) return res.status(400).json({ success: false, message: rangeError });
 
-    const [child, therapist, rules, busy, leaves] = await Promise.all([
-      loadChild(childId),
+    const [childrenCount, therapist, rules, busy, leaves, allowMulti] = await Promise.all([
+      User.countDocuments({ _id: { $in: targetChildIds }, role: "Child" }),
       User.exists({ _id: therapistId, role: "Therapist" }),
       TherapistAvailability.find({ therapistId, isActive: true }).lean(),
-      loadCustomBusy({ therapistId, childId, from: startDate, to: endDate }),
+      loadCustomBusy({ therapistId, childIds: targetChildIds, from: startDate, to: endDate }),
       loadTherapistLeaves(therapistId, startDate, endDate),
+      therapistAllowsMultipleChildren(therapistId),
     ]);
-    if (!child) return res.status(404).json({ success: false, message: "Child not found." });
+    if (childrenCount !== targetChildIds.length) {
+      return res.status(404).json({ success: false, message: "One or more selected children were not found." });
+    }
     if (!therapist) return res.status(404).json({ success: false, message: "Therapist not found." });
+    if (targetChildIds.length > 1 && !allowMulti) {
+      return res.status(400).json({
+        success: false,
+        message: "This therapist's service only allows 1 child per session.",
+      });
+    }
 
     const dates = {};
     WORKING_DAYS.forEach((d) => (dates[d] = []));
@@ -9427,10 +9793,17 @@ exports.getChildCustomWeekOptions = async (req, res) => {
         let bad = 0;
 
         for (const date of dates[day]) {
+          const tClash = busy.therapist.some(
+            (x) =>
+              x.date === date &&
+              x.a < b &&
+              a < x.b &&
+              !(allowMulti && x.type !== "batch" && x.a === a && x.b === b)
+          );
           if (onLeave(leaves, date)) bad++;
           else if (!allowPast && date === today && a <= nowMin) bad++;
           else if (!availableOnDate(rules, date, a, b, allowPast)) bad++;
-          else if (findHit(busy.therapist, date, a, b) || findHit(busy.child, date, a, b)) bad++;
+          else if (tClash || findHit(busy.child, date, a, b)) bad++;
         }
 
         return {
@@ -9468,11 +9841,12 @@ exports.saveChildCustomSchedule = async (req, res) => {
     const { childId } = req.params;
     const {
       therapistId,
-      mode = "weekly",            
-      feeType = null,            
+      mode = "weekly",
+      feeType = null,
       packageId = null,
       discountedPrice = undefined,
       monthlyInvoicePayload = null,
+      childBillingMap = null,
     } = req.body;
     const skipConflicts = req.body.skipConflicts === true;
     const sessionMinutes = Number(req.body.sessionMinutes);
@@ -9483,13 +9857,15 @@ exports.saveChildCustomSchedule = async (req, res) => {
       return res.status(r.status).json({ success: false, message: r.error });
     }
 
+    const targetChildIds = r.targetChildIds || [String(childId)];
+    const allowMulti = Boolean(r.allowMulti);
+
     // Sessions that clash, and the ones that are free
     const conflictKeys = new Set(r.conflicts.map((c) => `${c.date}|${c.startTime}`));
     const freeSessions = r.sessions.filter(
       (s) => !conflictKeys.has(`${s.date}|${s.startTime}`)
     );
 
-    // Normal save: any conflict stops everything (same as before)
     if (r.conflicts.length && !skipConflicts) {
       return res.status(409).json({
         success: false,
@@ -9499,189 +9875,216 @@ exports.saveChildCustomSchedule = async (req, res) => {
       });
     }
 
-    // Skip mode: nothing left to create
     if (freeSessions.length === 0) {
       return res.status(400).json({
         success: false,
         message: "Every session has a conflict, so nothing can be created.",
       });
     }
-    const firstSessionDate = [...freeSessions]
-      .map((s) => s.date)
-      .sort()[0];
+
+    const firstSessionDate = [...freeSessions].map((s) => s.date).sort()[0];
     const firstSessionMonth = firstSessionDate.slice(0, 7);
     const isSingleDay = mode === "single";
 
-    const [childDoc, existingFirstMonthInvoice, hasActive] = await Promise.all([
-      User.findById(childId).select("packageId discountedPrice").lean(),
-      Invoice.findOne({
-        childId,
-        billingMonth: firstSessionMonth,
-        status: { $ne: "Cancelled" },
-      })
-        .select("_id invoiceNumber")
-        .lean(),
-      childHasActiveSessions(childId),
+    // Preload therapist & system session fees once if any child uses per-session
+    const [therapistAssignmentDoc, sysSettingsDoc] = await Promise.all([
+      TherapistAssignment.findOne({ therapistId }).select("sessionFees").lean(),
+      SystemSetting.findOne().select("sessionFees").lean(),
     ]);
+    const resolvedSessionRate = SESSION_MINUTES.includes(sessionMinutes)
+      ? resolveSessionFee(therapistAssignmentDoc, sysSettingsDoc, sessionMinutes)
+      : null;
 
-    if (!childDoc) {
-      return res.status(404).json({ success: false, message: "Child not found." });
-    }
+    // Validate billing config per child
+    const resolvedPlans = [];
+    for (const cid of targetChildIds) {
+      const cfg =
+        childBillingMap && typeof childBillingMap === "object" && childBillingMap[cid]
+          ? childBillingMap[cid]
+          : { feeType, packageId, discountedPrice, monthlyInvoicePayload };
 
-    const hasFirstMonthInvoice = Boolean(existingFirstMonthInvoice);
+      const cFeeType = cfg.feeType ?? null;
+      const cPackageId = cfg.packageId ?? null;
+      const cDiscountedPrice = cfg.discountedPrice;
+      const cMonthlyPayload = cfg.monthlyInvoicePayload ?? null;
 
-    // ---- Rule 3: Single day -> Per Session ONLY & ALWAYS COMPULSORY ----
-    if (isSingleDay) {
-      if (feeType !== "per-session") {
+      const [childDoc, existingFirstMonthInvoice, hasActive] = await Promise.all([
+        User.findById(cid).select("fullName packageId discountedPrice").lean(),
+        Invoice.findOne({
+          childId: cid,
+          billingMonth: firstSessionMonth,
+          status: { $ne: "Cancelled" },
+        })
+          .select("_id invoiceNumber")
+          .lean(),
+        childHasActiveSessions(cid),
+      ]);
+
+      if (!childDoc) {
+        return res.status(404).json({ success: false, message: "Child not found." });
+      }
+
+      const cName = childDoc.fullName || "Child";
+      const hasFirstMonthInvoice = Boolean(existingFirstMonthInvoice);
+
+      if (isSingleDay) {
+        if (cFeeType !== "per-session") {
+          return res.status(400).json({
+            success: false,
+            message: `${cName}: Single day schedule requires Per Session fee type.`,
+          });
+        }
+      } else if (hasFirstMonthInvoice) {
+        if (cFeeType === "per-month") {
+          return res.status(409).json({
+            success: false,
+            message: `${cName} already has a monthly invoice (${existingFirstMonthInvoice.invoiceNumber}) for ${firstSessionMonth}.`,
+          });
+        }
+        if (cFeeType !== null && cFeeType !== "per-session") {
+          return res.status(400).json({ success: false, message: `Invalid fee type for ${cName}.` });
+        }
+      } else if (!["per-month", "per-session"].includes(cFeeType)) {
         return res.status(400).json({
           success: false,
-          message: "Single day schedule requires Per Session fee type.",
+          message: `Select a fee type (Per Month or Per Session) for ${cName}.`,
         });
       }
-    } else if (hasFirstMonthInvoice) {
-      // ---- Rule 2: Already has first session's monthly invoice -> Per Month blocked, Per Session optional ----
-      if (feeType === "per-month") {
-        return res.status(409).json({
-          success: false,
-          message: `Child already has a monthly invoice (${existingFirstMonthInvoice.invoiceNumber}) for ${firstSessionMonth}.`,
-        });
-      }
-      if (feeType !== null && feeType !== "per-session") {
-        return res.status(400).json({ success: false, message: "Invalid fee type." });
-      }
-    } else {
-      // ---- Rule 1: No monthly invoice for first session's month -> Compulsory (per-month or per-session) ----
-      if (!["per-month", "per-session"].includes(feeType)) {
+
+      if (cFeeType === "per-month" && !cMonthlyPayload) {
         return res.status(400).json({
           success: false,
-          message: "Select a fee type (Per Month or Per Session).",
+          message: `Please generate the monthly invoice for ${cName} (${firstSessionMonth}) before saving sessions.`,
         });
       }
-    }
 
-    // ---- Rule 4: If per-month -> invoice must be generated/prepared before saving ----
-    if (feeType === "per-month" && !monthlyInvoicePayload) {
-      return res.status(400).json({
-        success: false,
-        message: `Please generate the monthly invoice for ${firstSessionMonth} before saving sessions.`,
+      let cFee = null;
+      let cFinalPackageId = null;
+
+      if (cFeeType === "per-session") {
+        if (!SESSION_MINUTES.includes(sessionMinutes)) {
+          return res.status(400).json({
+            success: false,
+            message: "Per-session fee is not supported for this session length.",
+          });
+        }
+        if (resolvedSessionRate === null) {
+          return res.status(400).json({
+            success: false,
+            message: `No fee is set for ${sessionMinutes} minute sessions. Add the system session fee first.`,
+          });
+        }
+        cFee = resolvedSessionRate;
+      } else if (cFeeType === "per-month") {
+        const isCustomMonthly = Boolean(cMonthlyPayload?.isCustomPrice);
+        cFinalPackageId = isCustomMonthly ? null : (cPackageId || childDoc.packageId || null);
+        if (!isCustomMonthly && !cFinalPackageId) {
+          return res.status(400).json({
+            success: false,
+            message: `Select a package or custom price for ${cName}.`,
+          });
+        }
+        if (cFinalPackageId) {
+          const pkgDoc = await Package.findById(cFinalPackageId).select("price").lean();
+          if (!pkgDoc) {
+            return res.status(400).json({ success: false, message: `Package not found for ${cName}.` });
+          }
+          if (cDiscountedPrice !== undefined && cDiscountedPrice !== null && cDiscountedPrice !== "") {
+            const disc = Number(cDiscountedPrice);
+            if (!Number.isFinite(disc) || disc < 0) {
+              return res.status(400).json({ success: false, message: "Discount must be 0 or greater." });
+            }
+            if (disc >= pkgDoc.price) {
+              return res.status(400).json({
+                success: false,
+                message: `Discount must be less than the package rate (PKR ${pkgDoc.price}).`,
+              });
+            }
+          }
+        }
+      }
+
+      const appointmentFeeType = !cFeeType && hasFirstMonthInvoice ? "per-month" : cFeeType;
+      if (!cFeeType && hasFirstMonthInvoice && !cFinalPackageId) {
+        cFinalPackageId = childDoc.packageId || null;
+      }
+
+      resolvedPlans.push({
+        childId: cid,
+        childObjectId: new mongoose.Types.ObjectId(cid),
+        childDoc,
+        hasActive,
+        feeType: cFeeType,
+        appointmentFeeType,
+        fee: cFee,
+        packageId: cPackageId,
+        finalPackageId: cFinalPackageId,
+        discountedPrice: cDiscountedPrice,
+        monthlyInvoicePayload: cMonthlyPayload,
       });
     }
 
-    // ---- Rule 5: Block changing package if child already has package + active sessions ----
-    if (feeType === "per-month" && packageId && childDoc.packageId) {
-      const isChangingPackage = String(childDoc.packageId) !== String(packageId);
-      if (isChangingPackage && hasActive) {
-        return res.status(409).json({
-          success: false,
-          message:
-            "Child already has a package and active sessions. You cannot change the package—only edit and update the price.",
-        });
-      }
-    }
-
-    // ---- Fee check (same as before) ----
-    let fee = null;
-    let finalPackageId = null;
-
-    // if (!["per-session", "per-month"].includes(feeType)) {
-    //   return res.status(400).json({ success: false, message: "Select a fee type." });
-    // }
-
-    if (feeType === "per-session") {
-      if (!SESSION_MINUTES.includes(sessionMinutes)) {
-        return res.status(400).json({
-          success: false,
-          message: "Per-session fee is not supported for this session length.",
-        });
-      }
-      const [assignment, settings] = await Promise.all([
-        TherapistAssignment.findOne({ therapistId }).select("sessionFees").lean(),
-        SystemSetting.findOne().select("sessionFees").lean(),
-      ]);
-      fee = resolveSessionFee(assignment, settings, sessionMinutes);
-      if (fee === null) {
-        return res.status(400).json({
-          success: false,
-          message: `No fee is set for ${sessionMinutes} minute sessions. Add the system session fee first.`,
-        });
-      }
-    } else if (feeType === "per-month") {
-      finalPackageId = packageId || childDoc.packageId;
-      if (!finalPackageId) {
-        return res.status(400).json({ success: false, message: "Select a package for this child." });
-      }
-      const pkgDoc = await Package.findById(finalPackageId).select("price").lean();
-      if (!pkgDoc) {
-        return res.status(400).json({ success: false, message: "Package not found." });
-      }
-      if (discountedPrice !== undefined && discountedPrice !== null && discountedPrice !== "") {
-        const disc = Number(discountedPrice);
-        if (!Number.isFinite(disc) || disc < 0) {
-          return res.status(400).json({ success: false, message: "Discount must be 0 or greater." });
-        }
-        if (disc >= pkgDoc.price) {
-          return res.status(400).json({
-            success: false,
-            message: `Discount must be less than the package rate (PKR ${pkgDoc.price}).`,
-          });
-        }
-      }
-    }
-    const appointmentFeeType =
-      !feeType && hasFirstMonthInvoice ? "per-month" : feeType;
-    if (!feeType && hasFirstMonthInvoice && !finalPackageId) {
-      finalPackageId = childDoc.packageId || null;
-    }
-
-    const childObjectId = new mongoose.Types.ObjectId(childId);
     const therapistObjectId = new mongoose.Types.ObjectId(therapistId);
+    const childObjectIds = resolvedPlans.map((p) => p.childObjectId);
+    const firstPlan = resolvedPlans[0];
 
-    // These are filled inside the transaction
     let created = [];
     let skippedInTransaction = [];
-    let createdInvoice = null;
+    let createdInvoices = [];
 
     session = await mongoose.startSession();
 
     await session.withTransaction(async () => {
-      // A transaction can retry, so start clean every time
       created = [];
       skippedInTransaction = [];
-      createdInvoice = null;
+      createdInvoices = [];
 
-      // STEP 1: lock the child
-      const lockIds = [childObjectId, therapistObjectId].sort((a, b) =>
+      // STEP 1: lock all children + therapist in deterministic order to avoid deadlocks
+      const lockIds = [...childObjectIds, therapistObjectId].sort((a, b) =>
         String(a).localeCompare(String(b))
       );
+      const childIdSet = new Set(targetChildIds);
       for (const lockId of lockIds) {
         const lockRes = await User.collection.updateOne(
           { _id: lockId },
           { $inc: { _bookingLockVersion: 1 } },
           { session }
         );
-        if (lockRes.matchedCount !== 1 && String(lockId) === String(childObjectId)) {
+        if (lockRes.matchedCount !== 1 && childIdSet.has(String(lockId))) {
           throw new Error("CHILD_NOT_FOUND");
         }
       }
 
-      if (feeType === "per-month") {
-        const userUpdate = {};
-        if (packageId && (!childDoc.packageId || !hasActive)) {
-          userUpdate.packageId = packageId;
-          if (String(childDoc.packageId || "") !== String(packageId)) {
-            userUpdate.discountedPrice =
-              discountedPrice !== undefined && discountedPrice !== "" && discountedPrice !== null
-                ? Number(discountedPrice)
-                : null;
+      for (const plan of resolvedPlans) {
+        if (plan.feeType === "per-month" && !plan.monthlyInvoicePayload?.isCustomPrice) {
+          const userUpdate = {};
+          if (plan.packageId) {
+            userUpdate.packageId = plan.packageId;
+            if (String(plan.childDoc.packageId || "") !== String(plan.packageId)) {
+              userUpdate.discountedPrice =
+                plan.discountedPrice !== undefined && plan.discountedPrice !== "" && plan.discountedPrice !== null
+                  ? Number(plan.discountedPrice)
+                  : null;
+            }
           }
-        }
-        if (discountedPrice !== undefined) {
-          const disc = Number(discountedPrice);
-          userUpdate.discountedPrice =
-            discountedPrice === "" || discountedPrice === null || disc <= 0 ? null : disc;
-        }
-        if (Object.keys(userUpdate).length > 0) {
-          await User.updateOne({ _id: childObjectId }, { $set: userUpdate }, { session });
+          if (plan.discountedPrice !== undefined) {
+            const disc = Number(plan.discountedPrice);
+            userUpdate.discountedPrice =
+              plan.discountedPrice === "" || plan.discountedPrice === null || disc <= 0 ? null : disc;
+          }
+          if (Object.keys(userUpdate).length > 0) {
+            await User.updateOne({ _id: plan.childObjectId }, { $set: userUpdate }, { session });
+            if (
+              plan.packageId &&
+              String(plan.childDoc.packageId || "") !== String(plan.packageId)
+            ) {
+              await syncUpcomingPerMonthSessionsPackage(
+                plan.childObjectId,
+                plan.packageId,
+                session
+              );
+            }
+          }
         }
       }
 
@@ -9700,7 +10103,7 @@ exports.saveChildCustomSchedule = async (req, res) => {
             $elemMatch: {
               date: { $gte: minDateUtc, $lte: maxDateUtc },
               sessionType: { $nin: INACTIVE_TYPES },
-              "children.childId": childObjectId,
+              "children.childId": { $in: childObjectIds },
             },
           },
         })
@@ -9712,7 +10115,7 @@ exports.saveChildCustomSchedule = async (req, res) => {
           therapistId: therapistObjectId,
           $or: monthPairs,
         })
-          .select("year month appointments.date appointments.startTime appointments.endTime appointments.sessionType")
+          .select("_id year month appointments._id appointments.type appointments.date appointments.startTime appointments.endTime appointments.sessionType")
           .session(session)
           .lean(),
       ]);
@@ -9721,10 +10124,8 @@ exports.saveChildCustomSchedule = async (req, res) => {
       for (const doc of childDocs) {
         for (const ap of doc.appointments || []) {
           if (INACTIVE_TYPES.includes(ap.sessionType)) continue;
-          const hasThisChild = (ap.children || []).some(
-            (c) => String(c.childId) === String(childObjectId)
-          );
-          if (!hasThisChild) continue;
+          const hasAnyTarget = (ap.children || []).some((c) => childIdSet.has(String(c.childId)));
+          if (!hasAnyTarget) continue;
           const dk = new Date(ap.date).toISOString().slice(0, 10);
           if (!childBusyByDate.has(dk)) childBusyByDate.set(dk, []);
           childBusyByDate.get(dk).push({ startTime: ap.startTime, endTime: ap.endTime });
@@ -9732,19 +10133,35 @@ exports.saveChildCustomSchedule = async (req, res) => {
       }
 
       const therapistBusyByDate = new Map();
+      const exactSlotMap = new Map();
       for (const doc of therapistDocs) {
         for (const ap of doc.appointments || []) {
           if (INACTIVE_TYPES.includes(ap.sessionType)) continue;
           const dk = new Date(ap.date).toISOString().slice(0, 10);
           if (!therapistBusyByDate.has(dk)) therapistBusyByDate.set(dk, []);
-          therapistBusyByDate.get(dk).push({ startTime: ap.startTime, endTime: ap.endTime });
+          therapistBusyByDate.get(dk).push({ startTime: ap.startTime, endTime: ap.endTime, type: ap.type });
+          if (ap.type !== "batch") {
+            exactSlotMap.set(`${dk}|${ap.startTime}|${ap.endTime}`, {
+              scheduleDocId: doc._id,
+              appointmentId: ap._id,
+            });
+          }
         }
       }
 
       const overlaps = (list, startTime, endTime) =>
         (list || []).some((x) => x.startTime < endTime && x.endTime > startTime);
 
+      const childEntriesToInsert = resolvedPlans.map((plan) => ({
+        childId: plan.childObjectId,
+        attendance_status: "Pending",
+        feeType: plan.appointmentFeeType || null,
+        fee: plan.appointmentFeeType === "per-session" ? plan.fee : null,
+        packageId: plan.appointmentFeeType === "per-month" ? (plan.finalPackageId || null) : null,
+      }));
+
       const byMonth = new Map();
+      const mergeOps = [];
 
       for (const s of freeSessions) {
         const dk = s.date;
@@ -9757,7 +10174,18 @@ exports.saveChildCustomSchedule = async (req, res) => {
           throw new Error("CHILD_TIME_CONFLICT");
         }
 
-        if (overlaps(therapistBusyByDate.get(dk), s.startTime, s.endTime)) {
+        const exactKey = `${dk}|${s.startTime}|${s.endTime}`;
+        const existingExact = allowMulti ? exactSlotMap.get(exactKey) : null;
+        const therapistHits = (therapistBusyByDate.get(dk) || []).filter(
+          (x) => x.startTime < s.endTime && x.endTime > s.startTime
+        );
+        const canMergeIntoExisting =
+          Boolean(existingExact) &&
+          therapistHits.every(
+            (x) => x.type !== "batch" && x.startTime === s.startTime && x.endTime === s.endTime
+          );
+
+        if (therapistHits.length > 0 && !canMergeIntoExisting) {
           if (skipConflicts) {
             skippedInTransaction.push(s);
             continue;
@@ -9768,8 +10196,26 @@ exports.saveChildCustomSchedule = async (req, res) => {
         if (!childBusyByDate.has(dk)) childBusyByDate.set(dk, []);
         childBusyByDate.get(dk).push({ startTime: s.startTime, endTime: s.endTime });
 
+        if (canMergeIntoExisting) {
+          mergeOps.push({
+            updateOne: {
+              filter: {
+                _id: existingExact.scheduleDocId,
+                "appointments._id": existingExact.appointmentId,
+              },
+              update: {
+                $push: {
+                  "appointments.$.children": { $each: childEntriesToInsert },
+                },
+              },
+            },
+          });
+          created.push(s);
+          continue;
+        }
+
         if (!therapistBusyByDate.has(dk)) therapistBusyByDate.set(dk, []);
-        therapistBusyByDate.get(dk).push({ startTime: s.startTime, endTime: s.endTime });
+        therapistBusyByDate.get(dk).push({ startTime: s.startTime, endTime: s.endTime, type: "custom" });
 
         const monthKey = dk.slice(0, 7);
         if (!byMonth.has(monthKey)) byMonth.set(monthKey, []);
@@ -9782,95 +10228,97 @@ exports.saveChildCustomSchedule = async (req, res) => {
           type: "custom",
           sessionType: "regular",
           session_status: "Upcoming",
-          feeType: appointmentFeeType, 
-          fee,
-          packageId: finalPackageId,
-          children: [{ childId: childObjectId, attendance_status: "Pending" }],
+          feeType: firstPlan.appointmentFeeType || null,
+          fee: firstPlan.appointmentFeeType === "per-session" ? firstPlan.fee : null,
+          packageId: firstPlan.appointmentFeeType === "per-month" ? (firstPlan.finalPackageId || null) : null,
+          children: childEntriesToInsert,
         });
 
         created.push(s);
       }
 
-      // Single bulkWrite pushes ALL appointments across ALL months at once!
-      if (byMonth.size > 0) {
-        const bulkOps = [];
-        for (const [monthKey, appts] of byMonth.entries()) {
-          const [year, month] = monthKey.split("-").map(Number);
-          bulkOps.push({
-            updateOne: {
-              filter: { therapistId: therapistObjectId, year, month },
-              update: {
-                $setOnInsert: { therapistId: therapistObjectId, year, month },
-                $push: { appointments: { $each: appts } },
-              },
-              upsert: true,
+      const allOps = [...mergeOps];
+      for (const [monthKey, appts] of byMonth.entries()) {
+        const [year, month] = monthKey.split("-").map(Number);
+        allOps.push({
+          updateOne: {
+            filter: { therapistId: therapistObjectId, year, month },
+            update: {
+              $setOnInsert: { therapistId: therapistObjectId, year, month },
+              $push: { appointments: { $each: appts } },
             },
-          });
-        }
-        await Scheduling.bulkWrite(bulkOps, { session });
+            upsert: true,
+          },
+        });
+      }
+      if (allOps.length > 0) {
+        await Scheduling.bulkWrite(allOps, { session });
       }
 
-      if (created.length > 0 && feeType === "per-month" && monthlyInvoicePayload) {
-        const dup = await Invoice.exists({
-          childId: childObjectId,
-          billingMonth: firstSessionMonth,
-          status: { $ne: "Cancelled" },
-        }).session(session);
+      if (created.length > 0) {
+        for (const plan of resolvedPlans) {
+          if (plan.feeType !== "per-month" || !plan.monthlyInvoicePayload) continue;
 
-        if (dup) throw new Error("MONTHLY_INVOICE_EXISTS");
+          const dup = await Invoice.exists({
+            childId: plan.childObjectId,
+            billingMonth: firstSessionMonth,
+            status: { $ne: "Cancelled" },
+          }).session(session);
 
-        const items = (monthlyInvoicePayload.items || []).map((item) => {
-          const quantity = Number(item.quantity ?? 1) || 1;
-          const rate = Number(item.rate) || 0;
-          const discount = Math.max(Number(item.discount) || 0, 0);
-          const amount = Math.max(Number((quantity * rate - discount).toFixed(2)), 0);
-          return {
-            serviceName: item.serviceName,
-            description: item.description || `Monthly Package (${firstSessionMonth})`,
-            duration: 1,
-            durationUnit: "month",
-            quantity,
-            rate,
-            amount,
-            packageId: finalPackageId,
-          };
-        });
+          if (dup) throw new Error("MONTHLY_INVOICE_EXISTS");
 
-        const subTotal = Number(items.reduce((s, i) => s + i.quantity * i.rate, 0).toFixed(2));
-        const totalAmount = Number(items.reduce((s, i) => s + i.amount, 0).toFixed(2));
-        const discountAmount = Math.max(Number((subTotal - totalAmount).toFixed(2)), 0);
-        const invoiceNumber = await generateScheduleInvoiceNumber(session);
+          const items = (plan.monthlyInvoicePayload.items || []).map((item) => {
+            const quantity = Number(item.quantity ?? 1) || 1;
+            const rate = Number(item.rate) || 0;
+            const discount = Math.max(Number(item.discount) || 0, 0);
+            const amount = Math.max(Number((quantity * rate - discount).toFixed(2)), 0);
+            return {
+              serviceName: item.serviceName || "Monthly Therapy Fee",
+              description: item.description || `Monthly Package (${firstSessionMonth})`,
+              duration: 1,
+              durationUnit: "month",
+              quantity,
+              rate,
+              amount,
+              packageId: plan.monthlyInvoicePayload.isCustomPrice ? null : plan.finalPackageId,
+            };
+          });
 
-        const [inv] = await Invoice.create(
-          [
-            {
-              invoiceNumber,
-              childId: childObjectId,
-              createdBy: req.user._id || req.user.id,
-              invoiceDate: monthlyInvoicePayload.invoiceDate || new Date(),
-              dueDate: monthlyInvoicePayload.dueDate || null,
-              billingMonth: firstSessionMonth,
-              items,
-              subTotal,
-              discountType: discountAmount > 0 ? "fixed" : "none",
-              discountValue: discountAmount,
-              discountAmount,
-              taxPercentage: 0,
-              taxAmount: 0,
-              totalAmount,
-              paidAmount: 0,
-              balanceDue: totalAmount,
-              notes: monthlyInvoicePayload.notes || "Thanks for your business.",
-              status: "Pending",
-            },
-          ],
-          { session }
-        );
-        createdInvoice = inv;
+          const subTotal = Number(items.reduce((s, i) => s + i.quantity * i.rate, 0).toFixed(2));
+          const totalAmount = Number(items.reduce((s, i) => s + i.amount, 0).toFixed(2));
+          const discountAmount = Math.max(Number((subTotal - totalAmount).toFixed(2)), 0);
+          const invoiceNumber = await generateScheduleInvoiceNumber(session);
+
+          const [inv] = await Invoice.create(
+            [
+              {
+                invoiceNumber,
+                childId: plan.childObjectId,
+                createdBy: req.user._id || req.user.id,
+                invoiceDate: plan.monthlyInvoicePayload.invoiceDate || new Date(),
+                dueDate: plan.monthlyInvoicePayload.dueDate || null,
+                billingMonth: firstSessionMonth,
+                items,
+                subTotal,
+                discountType: discountAmount > 0 ? "fixed" : "none",
+                discountValue: discountAmount,
+                discountAmount,
+                taxPercentage: 0,
+                taxAmount: 0,
+                totalAmount,
+                paidAmount: 0,
+                balanceDue: totalAmount,
+                notes: plan.monthlyInvoicePayload.notes || "Thanks for your business.",
+                status: "Pending",
+              },
+            ],
+            { session }
+          );
+          createdInvoices.push(inv);
+        }
       }
     });
 
-    // Everything clashed at the last moment
     if (created.length === 0) {
       return res.status(409).json({
         success: false,
@@ -9880,7 +10328,7 @@ exports.saveChildCustomSchedule = async (req, res) => {
 
     await TherapistAssignment.updateMany(
       { therapistId: therapistObjectId },
-      { $addToSet: { childIds: childObjectId } }
+      { $addToSet: { childIds: { $each: childObjectIds } } }
     );
 
     const skipped = r.conflicts.length + skippedInTransaction.length;
@@ -9890,7 +10338,7 @@ exports.saveChildCustomSchedule = async (req, res) => {
       message: `${created.length} new therapy session(s) have been scheduled for you.`,
       type: "Appointment",
       audience: "users",
-      users: [String(childId), String(therapistId)],
+      users: [...new Set([...targetChildIds, String(therapistId)])],
       createdBy: req.user?.id,
       sendPush: true,
     }).catch((err) => console.error("saveChildCustomSchedule push error:", err.message));
@@ -9903,7 +10351,8 @@ exports.saveChildCustomSchedule = async (req, res) => {
       data: {
         created: created.length,
         skipped,
-        invoice: createdInvoice,
+        invoice: createdInvoices[0] || null,
+        invoices: createdInvoices,
       },
     });
   } catch (error) {
@@ -9912,7 +10361,7 @@ exports.saveChildCustomSchedule = async (req, res) => {
     if (error.message === "CHILD_TIME_CONFLICT") {
       return res.status(409).json({
         success: false,
-        message: "This child already has a session at that time.",
+        message: "One of the selected children already has a session at that time.",
       });
     }
     if (error.message === "THERAPIST_TIME_CONFLICT") {
@@ -9942,21 +10391,32 @@ exports.saveChildCustomSchedule = async (req, res) => {
     }
   }
 };
-const cancelCore = async ({ childId, appointmentId }) => {
+const cancelCore = async ({ childId, appointmentId, scope = "single", actorId = null }) => {
   try {
-    const r = await loadCustomAppointment(childId, appointmentId);
+    const r = await loadCustomAppointment(childId, appointmentId, scope);
     if (r.error) return { status: r.status, error: r.error };
-    const { doc, ap } = r;
+    const { doc, ap, unpaidInvoiceIds = [], targetChildIds = [] } = r;
 
-    if ((ap.children || []).length > 1) {
+    const isAll = String(scope || "single").toLowerCase() === "all";
+    const removingOneFromMulti = !isAll && (ap.children || []).length > 1;
+
+    if (removingOneFromMulti) {
       ap.children = ap.children.filter((c) => String(c.childId) !== String(childId));
     } else {
       ap.sessionType = "cancel";
+      ap.therapist_attendance = "cancel";
     }
 
     await doc.save();
-    await cancelUnpaidSessionInvoice(r.unpaidInvoiceId, "Appointment cancelled.");
-    return { status: 200, therapistId: String(doc.therapistId) };
+    for (const invId of unpaidInvoiceIds) {
+      await cancelUnpaidSessionInvoice(invId, "Appointment cancelled.", actorId);
+    }
+    return {
+      status: 200,
+      therapistId: String(doc.therapistId),
+      affectedChildIds: targetChildIds,
+      removingOneFromMulti,
+    };
   } catch (error) {
     console.error("cancelCore:", error);
     return { status: 500, error: "Failed to cancel appointment." };
@@ -9965,23 +10425,50 @@ const cancelCore = async ({ childId, appointmentId }) => {
 
 exports.cancelChildCustomAppointment = async (req, res) => {
   const { childId, appointmentId } = req.params;
-  const r = await cancelCore({ childId, appointmentId });
+  const scope = req.query?.scope || req.body?.scope || "single";
+  const r = await cancelCore({ childId, appointmentId, scope, actorId: req.user?.id });
   if (r.error) return res.status(r.status).json({ success: false, message: r.error });
 
   try {
-    await sendNotifications({
-      title: "Session Cancelled",
-      message: "A therapy session scheduled for you has been cancelled.",
-      type: "Reminder",
-      audience: "users",
-      users: [String(childId), r.therapistId],
-      createdBy: req.user?.id,
-      sendPush: true,
-    });
+    if (r.removingOneFromMulti) {
+      await Promise.all([
+        sendNotifications({
+          title: "Session Cancelled",
+          message: "A therapy session scheduled for you has been cancelled.",
+          type: "Reminder",
+          audience: "users",
+          users: [String(childId)],
+          createdBy: req.user?.id,
+          sendPush: true,
+        }),
+        sendNotifications({
+          title: "Shared Session Updated",
+          message: "One child was removed from your shared therapy session (session remains active for remaining children).",
+          type: "Reminder",
+          audience: "users",
+          users: [r.therapistId],
+          createdBy: req.user?.id,
+          sendPush: true,
+        }),
+      ]);
+    } else {
+      await sendNotifications({
+        title: "Session Cancelled",
+        message: "A therapy session scheduled for you has been cancelled.",
+        type: "Reminder",
+        audience: "users",
+        users: [...new Set([...(r.affectedChildIds || [String(childId)]), r.therapistId])],
+        createdBy: req.user?.id,
+        sendPush: true,
+      });
+    }
   } catch (e) {
     console.error("cancel notify:", e);
   }
-  return res.json({ success: true, message: "Appointment cancelled." });
+  return res.json({
+    success: true,
+    message: r.removingOneFromMulti ? "Child removed from shared appointment." : "Appointment cancelled.",
+  });
 };
 
 exports.bulkCancelAppointments = async (req, res) => {
@@ -9992,24 +10479,26 @@ exports.bulkCancelAppointments = async (req, res) => {
     }
 
     const results = [];
-    const notify = new Map(); 
+    const childCounts = new Map();
+    const therapistCounts = new Map();
 
     for (const it of items) {
-      const r = await cancelCore(it);
+      const r = await cancelCore({ ...it, actorId: req.user?.id });
       if (r.error) {
         results.push({ appointmentId: it.appointmentId, success: false, message: r.error });
         continue;
       }
       results.push({ appointmentId: it.appointmentId, success: true });
 
-      const key = String(it.childId);
-      const entry = notify.get(key) || { count: 0, therapists: new Set() };
-      entry.count += 1;
-      entry.therapists.add(r.therapistId);
-      notify.set(key, entry);
+      for (const cid of r.affectedChildIds || (it.childId ? [String(it.childId)] : [])) {
+        childCounts.set(cid, (childCounts.get(cid) || 0) + 1);
+      }
+      if (r.therapistId) {
+        therapistCounts.set(r.therapistId, (therapistCounts.get(r.therapistId) || 0) + 1);
+      }
     }
 
-    for (const [childId, { count, therapists }] of notify) {
+    for (const [cid, count] of childCounts.entries()) {
       try {
         await sendNotifications({
           title: "Session Cancelled",
@@ -10019,12 +10508,30 @@ exports.bulkCancelAppointments = async (req, res) => {
               : `${count} therapy sessions scheduled for you have been cancelled.`,
           type: "Reminder",
           audience: "users",
-          users: [childId, ...therapists],
+          users: [cid],
           createdBy: req.user?.id,
           sendPush: true,
         });
       } catch (e) {
-        console.error("bulk cancel notify:", e);
+        console.error("bulk cancel child notify:", e);
+      }
+    }
+    for (const [tid, count] of therapistCounts.entries()) {
+      try {
+        await sendNotifications({
+          title: "Session Cancelled",
+          message:
+            count === 1
+              ? "A therapy session on your schedule has been cancelled or updated."
+              : `${count} therapy sessions on your schedule have been cancelled or updated.`,
+          type: "Reminder",
+          audience: "users",
+          users: [tid],
+          createdBy: req.user?.id,
+          sendPush: true,
+        });
+      } catch (e) {
+        console.error("bulk cancel therapist notify:", e);
       }
     }
 
@@ -10049,11 +10556,13 @@ const postponeCore = async ({
   actorId,
   allowPast = false,
   slotGap,
+  scope = "single",
 }) => {
   try {
-    const r = await loadCustomAppointment(childId, appointmentId);
+    const isAll = String(scope || "single").toLowerCase() === "all";
+    const r = await loadCustomAppointment(childId, appointmentId, isAll ? "all" : "single");
     if (r.error) return { status: r.status, error: r.error };
-    const { doc, ap } = r;
+    const { doc, ap, unpaidInvoiceIds = [] } = r;
 
     if (!isValidDate(date) || !TIME_REGEX.test(startTime || "") || !TIME_REGEX.test(endTime || "")) {
       return { status: 400, error: "Pick a new date and time." };
@@ -10071,15 +10580,40 @@ const postponeCore = async ({
     if (sameTherapist && date === dateKeyOf(ap.date) && startTime === ap.startTime) {
       return { status: 400, error: "Pick a different date or time." };
     }
+    const originalDate = dateKeyOf(ap.date);
+
+    if (
+      date < originalDate ||
+      (date === originalDate && toMin(startTime) < toMin(ap.startTime))
+    ) {
+      return {
+        status: 400,
+        error: "A session cannot be rescheduled to an earlier date or time than its original slot.",
+      };
+    }
+
+    const movingAll = isAll || (ap.children || []).length <= 1;
+    const movingChildren = movingAll
+      ? [...(ap.children || [])]
+      : (ap.children || []).filter((c) => String(c.childId) === String(childId));
+    const movingChildIds = movingChildren.map((c) => String(c.childId));
+
+    const allowMulti = await therapistAllowsMultipleChildren(newTherapistId);
+    if (movingChildIds.length > 1 && !allowMulti) {
+      return {
+        status: 400,
+        error: "The selected therapist's service only allows 1 child per session.",
+      };
+    }
 
     const step = resolveSlotStep(slotGap, 15);
     const free = await computeFreeSlots({
       therapistId: newTherapistId,
-      childIds: [childId],
+      childIds: movingChildIds,
       date,
       minutes,
       step,
-      allowPast: Boolean(allowPast),
+      allowPast: false,
       includeBooked: true,
     });
     if (free.error) return { status: 400, error: free.error };
@@ -10090,10 +10624,37 @@ const postponeCore = async ({
     );
     if (!ok) return { status: 409, error: "That time is no longer available. Pick another one." };
 
-    if ((ap.children || []).length > 1) {
+    let resolvedNewTherapistFee = null;
+    if (!sameTherapist) {
+      const [newAssignment, settings] = await Promise.all([
+        TherapistAssignment.findOne({ therapistId: newTherapistId }).select("sessionFees").lean(),
+        SystemSetting.findOne().select("sessionFees").lean(),
+      ]);
+      resolvedNewTherapistFee = resolveSessionFee(newAssignment, settings, minutes);
+    }
+
+    const preparedChildren = movingChildren.map((c) => {
+      const cFeeType = c.feeType ?? ap.feeType ?? null;
+      const cRawFee = c.fee != null ? c.fee : (ap.fee ?? null);
+      const cFee =
+        cFeeType === "per-session"
+          ? (!sameTherapist && resolvedNewTherapistFee !== null ? resolvedNewTherapistFee : cRawFee)
+          : null;
+      const cPackageId = cFeeType === "per-month" ? (c.packageId ?? ap.packageId ?? null) : null;
+      return {
+        childId: c.childId,
+        attendance_status: "Pending",
+        feeType: cFeeType,
+        fee: cFee,
+        packageId: cPackageId,
+      };
+    });
+
+    if (!movingAll) {
       ap.children = ap.children.filter((c) => String(c.childId) !== String(childId));
     } else {
       ap.sessionType = "postponed";
+      ap.therapist_attendance = "postponed";
     }
 
     const d = utcMidnight(date);
@@ -10106,36 +10667,53 @@ const postponeCore = async ({
       : (await Scheduling.findOne({ therapistId: newTherapistId, year, month }))
         || new Scheduling({ therapistId: newTherapistId, year, month, appointments: [] });
 
-    let nextFee = ap.fee ?? null;
-    if (ap.feeType === "per-session" && !sameTherapist) {
-      const [newAssignment, settings] = await Promise.all([
-        TherapistAssignment.findOne({ therapistId: newTherapistId }).select("sessionFees").lean(),
-        SystemSetting.findOne().select("sessionFees").lean(),
-      ]);
-      const resolved = resolveSessionFee(newAssignment, settings, minutes);
-      if (resolved !== null) nextFee = resolved;
+    const existingTargetAp = allowMulti
+      ? (target.appointments || []).find(
+          (item) =>
+            !INACTIVE_TYPES.includes(item.sessionType) &&
+            item.type !== "batch" &&
+            dateKeyOf(item.date) === date &&
+            item.startTime === startTime &&
+            item.endTime === endTime
+        )
+      : null;
+
+    let resultAp;
+    if (existingTargetAp) {
+      const existingIds = new Set((existingTargetAp.children || []).map((c) => String(c.childId)));
+      for (const entry of preparedChildren) {
+        if (!existingIds.has(String(entry.childId))) {
+          existingTargetAp.children.push(entry);
+        }
+      }
+      resultAp = existingTargetAp;
+    } else {
+      const firstChild = preparedChildren[0] || {};
+      target.appointments.push({
+        date: d,
+        startTime,
+        endTime,
+        type: "custom",
+        sessionType: "alternate",
+        originalAppointmentId: ap._id,
+        session_status: "Upcoming",
+        feeType: firstChild.feeType || null,
+        fee: firstChild.feeType === "per-session" ? firstChild.fee : null,
+        packageId: firstChild.feeType === "per-month" ? (firstChild.packageId || null) : null,
+        children: preparedChildren,
+      });
+      resultAp = target.appointments[target.appointments.length - 1];
     }
-    target.appointments.push({
-      date: d,
-      startTime,
-      endTime,
-      type: "custom",
-      sessionType: "alternate",
-      originalAppointmentId: ap._id,
-      session_status: "Upcoming",
-      feeType: ap.feeType || null,
-      fee: ap.feeType === "per-session" ? nextFee : null,
-      packageId: ap.feeType === "per-month" ? (ap.packageId || null) : null,
-      children: [{ childId, attendance_status: "Pending" }],
-    });
     await target.save();
-    await cancelUnpaidSessionInvoice(r.unpaidInvoiceId, "Appointment postponed/rescheduled.");
-    
+    for (const invId of unpaidInvoiceIds) {
+      await cancelUnpaidSessionInvoice(invId, "Appointment postponed/rescheduled.", actorId);
+    }
+
     if (!sameDoc) await doc.save();
-    if (!sameTherapist) {
+    if (!sameTherapist && movingChildIds.length) {
       await TherapistAssignment.updateMany(
         { therapistId: new mongoose.Types.ObjectId(newTherapistId) },
-        { $addToSet: { childIds: new mongoose.Types.ObjectId(childId) } }
+        { $addToSet: { childIds: { $each: movingChildIds.map((id) => new mongoose.Types.ObjectId(id)) } } }
       );
     }
 
@@ -10144,13 +10722,12 @@ const postponeCore = async ({
       message: `Your therapy session has been rescheduled to ${date} from ${startTime} to ${endTime}.`,
       type: "Reminder",
       audience: "users",
-      users: [...new Set([String(childId), newTherapistId, oldTherapistId])],
+      users: [...new Set([...movingChildIds, newTherapistId, oldTherapistId])],
       createdBy: actorId,
       sendPush: true,
     });
 
-    const created = target.appointments[target.appointments.length - 1];
-    return { status: 200, data: { appointmentId: String(created._id), date, startTime, endTime } };
+    return { status: 200, data: { appointmentId: String(resultAp._id), date, startTime, endTime } };
   } catch (error) {
     console.error("postponeCore:", error);
     if (error.name === "ValidationError") {
@@ -10302,13 +10879,13 @@ exports.adminGetQuarterlyReport = async (req, res) => {
   }
 };
 
-const formatAppDate = (date) => {
-  const year = date.getFullYear();
-  const month = String(date.getMonth() + 1).padStart(2, '0');
-  const day = String(date.getDate()).padStart(2, '0');
-
-  return `${year}-${month}-${day}`;
-};
+const formatAppDate = (date = new Date()) =>
+  new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Karachi",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(date);
 
 const validDateKey = (value) => {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
@@ -10360,6 +10937,7 @@ exports.getAdminAttendance = async (req, res) => {
       search = "",
       childId,
       therapistId,
+      status = "all",
     } = req.query;
 
     // Admin authorization
@@ -10689,10 +11267,23 @@ exports.getAdminAttendance = async (req, res) => {
           cancelled: filteredData.filter((i) => i.attendanceStatus === "cancel").length,
         };
 
-    const total = filteredData.length;
+    const statusFilter = String(status || "all").trim().toLowerCase();
+    let statusFilteredData = filteredData;
+    if (["present", "absent", "pending"].includes(statusFilter)) {
+      statusFilteredData = filteredData.filter((item) => {
+        const val =
+          selectedType === "therapist"
+            ? String(item.therapistAttendance || "pending").toLowerCase()
+            : String(item.attendanceStatus || "pending").toLowerCase();
+        if (statusFilter === "present") return val === "present" || val === "complete";
+        return val === statusFilter;
+      });
+    }
+
+    const total = statusFilteredData.length;
     const totalPages = Math.ceil(total / pageLimit);
     const startIndex = (currentPage - 1) * pageLimit;
-    const paginatedData = filteredData.slice(startIndex, startIndex + pageLimit);
+    const paginatedData = statusFilteredData.slice(startIndex, startIndex + pageLimit);
 
     return res.status(200).json({
       success: true,
@@ -10728,10 +11319,13 @@ const CHILD_DB_STATUS = {
   pending: "Pending",
 };
 
-const deriveTherapistAttendanceFromChildren = (children = []) => {
+const deriveTherapistAttendanceFromChildren = (children = [], currentTherapistStatus = "pending") => {
   if (!children.length) return "pending";
   const statuses = children.map((c) => String(c.attendance_status || "Pending"));
   if (statuses.some((s) => s === "Complete" || s === "Present")) return "present";
+  if (children.length > 1 && String(currentTherapistStatus || "").toLowerCase() === "present") {
+    return "present";
+  }
   if (statuses.every((s) => s === "Absent")) return "absent";
   return "pending";
 };
@@ -10799,13 +11393,16 @@ exports.updateAdminAttendance = async (req, res) => {
         });
       }
 
-      // Compute synced therapist status from children after this update
+      // Compute synced therapist status from children after this update (multi-child safe)
       const updatedChildren = (ap.children || []).map((c) =>
         String(c.childId) === String(childId)
           ? { ...c, attendance_status: syncedChildStatus }
           : c
       );
-      const syncedTherapistStatus = deriveTherapistAttendanceFromChildren(updatedChildren);
+      const syncedTherapistStatus = deriveTherapistAttendanceFromChildren(
+        updatedChildren,
+        ap.therapist_attendance
+      );
 
       result = await Scheduling.updateOne(
         { _id: scheduleId },
@@ -10837,8 +11434,9 @@ exports.updateAdminAttendance = async (req, res) => {
         actorId,
       });
     } else {
-      // Therapist attendance updated -> sync all children in this appointment too
+      // Therapist attendance updated -> multi-child safe sync
       const apChildren = ap.children || [];
+      const isMultiChild = apChildren.length > 1;
 
       // Guard: do not revert any child who already has a paid per-session invoice
       if (syncedChildStatus !== "Complete") {
@@ -10852,30 +11450,54 @@ exports.updateAdminAttendance = async (req, res) => {
         }
       }
 
-      result = await Scheduling.updateOne(
-        { _id: scheduleId },
-        {
-          $set: {
-            "appointments.$[a].therapist_attendance": newStatus,
-            "appointments.$[a].therapist_attendance_marked_at":
-              newStatus === "pending" ? null : new Date(),
-            "appointments.$[a].children.$[].attendance_status": syncedChildStatus,
+      if (isMultiChild && newStatus === "present") {
+        // Multi-child session: only move still-Pending children to Complete; preserve already-Absent children
+        result = await Scheduling.updateOne(
+          { _id: scheduleId },
+          {
+            $set: {
+              "appointments.$[a].therapist_attendance": newStatus,
+              "appointments.$[a].therapist_attendance_marked_at": new Date(),
+              "appointments.$[a].children.$[c].attendance_status": "Complete",
+            },
           },
-        },
-        { arrayFilters: [{ "a._id": new mongoose.Types.ObjectId(appointmentId) }] },
-      );
+          {
+            arrayFilters: [
+              { "a._id": new mongoose.Types.ObjectId(appointmentId) },
+              { "c.attendance_status": "Pending" },
+            ],
+          }
+        );
+      } else {
+        result = await Scheduling.updateOne(
+          { _id: scheduleId },
+          {
+            $set: {
+              "appointments.$[a].therapist_attendance": newStatus,
+              "appointments.$[a].therapist_attendance_marked_at":
+                newStatus === "pending" ? null : new Date(),
+              "appointments.$[a].children.$[].attendance_status": syncedChildStatus,
+            },
+          },
+          { arrayFilters: [{ "a._id": new mongoose.Types.ObjectId(appointmentId) }] },
+        );
+      }
 
       if (!result.matchedCount) {
         return res.status(404).json({ success: false, message: "Attendance record not found." });
       }
 
-      // Trigger per-session invoice generation / cancellation for each child
+      // Trigger per-session invoice generation / cancellation for each affected child
       for (const c of apChildren) {
+        const targetChildStatus =
+          isMultiChild && newStatus === "present"
+            ? (c.attendance_status === "Pending" ? "Complete" : c.attendance_status)
+            : syncedChildStatus;
         const invRes = await handlePerSessionAttendanceInvoice({
           scheduleDoc: doc,
           appointmentId,
           childId: c.childId,
-          attendanceStatus: syncedChildStatus,
+          attendanceStatus: targetChildStatus,
           actorId,
         });
         if (invRes?.invoice) invoiceResult = invRes;
@@ -10906,7 +11528,7 @@ exports.getSessionFeeInfo = async (req, res) => {
         ? billingMonth
         : null;
 
-    const [child, assignment, settings, firstMonthInvoice, hasActiveSessions] = await Promise.all([
+    const [child, assignment, settings, firstMonthInvoice, hasActiveSessions, allowMultipleChildren] = await Promise.all([
       User.findOne({ _id: childId, role: "Child" })
         .select("fullName fatherName address packageId discountedPrice")
         .lean(),
@@ -10922,6 +11544,7 @@ exports.getSessionFeeInfo = async (req, res) => {
             .lean()
         : null,
       childHasActiveSessions(childId),
+      therapistAllowsMultipleChildren(therapistId),
     ]);
 
     if (!child) {
@@ -10936,10 +11559,11 @@ exports.getSessionFeeInfo = async (req, res) => {
       success: true,
       data: {
         billingMonth: targetMonth,
+        allowMultipleChildren,
         hasFirstMonthInvoice: Boolean(firstMonthInvoice),
         firstMonthInvoice: firstMonthInvoice || null,
         hasActiveSessions,
-        canChangePackage: !(Boolean(child.packageId) && hasActiveSessions),
+        canChangePackage: true,
         child: {
           _id: child._id,
           fullName: child.fullName,
@@ -10963,6 +11587,214 @@ exports.getSessionFeeInfo = async (req, res) => {
   } catch (error) {
     console.error("getSessionFeeInfo:", error);
     return res.status(500).json({ success: false, message: "Failed to load fee info." });
+  }
+};
+
+exports.getPendingPrograms = async (req, res) => {
+  try {
+    const rawStatus = String(req.query?.status || "pending").trim().toLowerCase();
+    const validStatuses = ["pending", "approved", "rejected", "all"];
+    const statusFilter = validStatuses.includes(rawStatus) ? rawStatus : "pending";
+    const page = Math.max(parseInt(req.query?.page, 10) || 1, 1);
+    const limit = Math.min(Math.max(parseInt(req.query?.limit, 10) || 10, 1), 50);
+    const search = String(req.query?.search || "").trim();
+
+    const baseStatusQuery =
+      statusFilter === "all"
+        ? {}
+        : statusFilter === "approved"
+          ? { approvalStatus: { $in: ["approved", null] } }
+          : { approvalStatus: statusFilter };
+
+    const query = { ...baseStatusQuery };
+
+    if (search) {
+      const rx = new RegExp(escapeRegex(search), "i");
+      const matchingUsers = await User.find({
+        fullName: rx,
+        role: { $in: ["Child", "Therapist"] },
+      })
+        .select("_id")
+        .lean();
+      const matchedUserIds = matchingUsers.map((u) => u._id);
+      query.$or = [
+        { programName: rx },
+        ...(matchedUserIds.length > 0
+          ? [{ userId: { $in: matchedUserIds } }, { therapistId: { $in: matchedUserIds } }]
+          : []),
+      ];
+    }
+
+    const [items, total, pendingCount, approvedCount, rejectedCount] = await Promise.all([
+      Program.find(query)
+        .populate("userId", "fullName profileImage age fatherName")
+        .populate("therapistId", "fullName profileImage email")
+        .populate("reviewedBy", "fullName role")
+        .sort({ updatedAt: -1 })
+        .skip((page - 1) * limit)
+        .limit(limit)
+        .lean(),
+      Program.countDocuments(query),
+      Program.countDocuments({ approvalStatus: "pending" }),
+      Program.countDocuments({ approvalStatus: { $in: ["approved", null] } }),
+      Program.countDocuments({ approvalStatus: "rejected" }),
+    ]);
+
+    const data = items.map((p) => ({
+      ...p,
+      approvalStatus: p.approvalStatus || "approved",
+      child: p.userId && typeof p.userId === "object" ? p.userId : null,
+      therapist: p.therapistId && typeof p.therapistId === "object" ? p.therapistId : null,
+      reviewer: p.reviewedBy && typeof p.reviewedBy === "object" ? p.reviewedBy : null,
+    }));
+
+    return res.status(200).json({
+      success: true,
+      pendingCount,
+      counts: {
+        pending: pendingCount,
+        approved: approvedCount,
+        rejected: rejectedCount,
+      },
+      pagination: {
+        page,
+        limit,
+        total,
+        hasMore: page * limit < total,
+      },
+      data,
+    });
+  } catch (error) {
+    console.error("getPendingPrograms error:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Failed to load program requests.",
+    });
+  }
+};
+
+exports.getPendingProgramsCount = async (req, res) => {
+  try {
+    const pendingCount = await Program.countDocuments({ approvalStatus: "pending" });
+    return res.status(200).json({
+      success: true,
+      pendingCount,
+    });
+  } catch (error) {
+    console.error("getPendingProgramsCount error:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Failed to load pending count.",
+    });
+  }
+};
+
+exports.approveProgramRequest = async (req, res) => {
+  try {
+    const { programId } = req.params;
+    if (!mongoose.isValidObjectId(programId)) {
+      return res.status(400).json({ success: false, message: "Invalid programId." });
+    }
+
+    const program = await Program.findById(programId);
+    if (!program) {
+      return res.status(404).json({ success: false, message: "Program not found." });
+    }
+
+    program.approvalStatus = "approved";
+    program.rejectionReason = "";
+    program.reviewedBy = req.user?._id || req.user?.id || null;
+    program.reviewedAt = new Date();
+    await program.save();
+
+    const goalTitles = (program.programGoals || []).map((g) => g.title).filter(Boolean);
+    if (goalTitles.length > 0) {
+      recordClinicGoalSuggestions({
+        serviceId: program.serviceId,
+        serviceName: program.programName,
+        titles: goalTitles,
+      }).catch(() => {});
+    }
+
+    try {
+      const childDoc = await User.findById(program.userId).select("fullName").lean();
+      await sendNotifications({
+        recipientIds: [program.therapistId],
+        senderId: req.user?._id || req.user?.id,
+        title: "Program Approved",
+        message: `Your program "${program.programName}" for ${childDoc?.fullName || "the child"} has been approved by Admin.`,
+        type: "program_approval",
+        data: { programId: String(program._id), status: "approved" },
+      }).catch(() => {});
+    } catch (notifErr) {
+      console.log("Approve program notification skipped:", notifErr?.message);
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: "Program approved successfully.",
+      program,
+    });
+  } catch (error) {
+    console.error("approveProgramRequest error:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Failed to approve program.",
+    });
+  }
+};
+
+exports.rejectProgramRequest = async (req, res) => {
+  try {
+    const { programId } = req.params;
+    const reason = String(req.body?.reason || "").trim();
+
+    if (!mongoose.isValidObjectId(programId)) {
+      return res.status(400).json({ success: false, message: "Invalid programId." });
+    }
+    if (!reason) {
+      return res.status(400).json({
+        success: false,
+        message: "Please provide a rejection reason.",
+      });
+    }
+
+    const program = await Program.findById(programId);
+    if (!program) {
+      return res.status(404).json({ success: false, message: "Program not found." });
+    }
+
+    program.approvalStatus = "rejected";
+    program.rejectionReason = reason;
+    program.reviewedBy = req.user?._id || req.user?.id || null;
+    program.reviewedAt = new Date();
+    await program.save();
+
+    try {
+      const childDoc = await User.findById(program.userId).select("fullName").lean();
+      await sendNotifications({
+        recipientIds: [program.therapistId],
+        senderId: req.user?._id || req.user?.id,
+        title: "Program Rejected — Revision Required",
+        message: `Your program "${program.programName}" for ${childDoc?.fullName || "the child"} was rejected. Reason: ${reason}`,
+        type: "program_approval",
+        data: { programId: String(program._id), status: "rejected", reason },
+      }).catch(() => {});
+    } catch (notifErr) {
+      console.log("Reject program notification skipped:", notifErr?.message);
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: "Program rejected with reason.",
+      program,
+    });
+  } catch (error) {
+    console.error("rejectProgramRequest error:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Failed to reject program.",
+    });
   }
 };
 

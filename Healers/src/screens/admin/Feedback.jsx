@@ -64,13 +64,19 @@ const DEFAULT_AVATAR = "https://i.pravatar.cc/150?img=1";
 function mapFeedbackItem(item, status) {
   if (status === "pending") {
     const person = item.therapistId || item.childId || {};
+    const cid = String(item.childId?._id || item.childId || "");
+    const childName = item.childId?.fullName || item.childId?.name || "Child";
     return {
-      id: item.appointmentId,
+      id: `${item.appointmentId}_${cid}`,
+      appointmentId: String(item.appointmentId),
+      childId: cid || null,
+      childName,
+      startTime: item.session?.startTime || "",
       name: person.fullName || "Unknown",
       role: item.therapistId ? "Parent" : "Therapist",
       status: "New",
       rating: null,
-      comment: `Session on ${formatDate(item.session?.date)} (${item.session?.startTime || ""} - ${
+      comment: `Session for ${childName} on ${formatDate(item.session?.date)} (${item.session?.startTime || ""} - ${
         item.session?.endTime || ""
       }) is awaiting feedback.`,
       avatar: DEFAULT_AVATAR,
@@ -288,7 +294,7 @@ export default function FeedbackScreen({ navigation }) {
   const handleSendReminder = async (item) => {
     try {
       setSendingReminderId(item.id);
-      const res = await sendFeedbackReminder(item.id);
+      const res = await sendFeedbackReminder(item.appointmentId || item.id, item.childId);
 
       if (res?.success) {
         Alert.alert(
@@ -482,7 +488,20 @@ export default function FeedbackScreen({ navigation }) {
                     </View>
 
                     {/* RIGHT SIDE */}
-                    {item.tab !== "pending" && (
+                    {item.tab === "pending" ? (
+                      <View style={styles.appointmentInfo}>
+                        <Text style={styles.detailLine}>
+                          <Text style={styles.detailLabel}>For:</Text>
+                          {item.childName}
+                        </Text>
+                        {!!item.startTime && (
+                          <Text style={styles.detailLine}>
+                            <Text style={styles.detailLabel}>Appt:</Text>
+                            {formatTo12Hour(item.startTime)}
+                          </Text>
+                        )}
+                      </View>
+                    ) : (
                       <View style={styles.appointmentInfo}>
                         <Text style={styles.detailLine}>
                           <Text style={styles.detailLabel}>For:</Text>

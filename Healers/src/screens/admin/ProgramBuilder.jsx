@@ -10,7 +10,9 @@ import React, {
 import {
   ActivityIndicator,
   Alert,
+  KeyboardAvoidingView,
   Modal,
+  Platform,
   RefreshControl,
   ScrollView,
   StyleSheet,
@@ -23,11 +25,15 @@ import {
 
 import Feather from '@expo/vector-icons/Feather';
 import Ionicons from '@expo/vector-icons/Ionicons';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import {
+  approveProgramRequestApi,
+  getPendingProgramsApi,
+  getPendingProgramsCountApi,
   getProgramTherapistChildrenApi,
   getProgramTherapistsApi,
-  getServices,
+  rejectProgramRequestApi,
 } from '../../api/admin/api';
 import { adminLoginAsUserApi } from '../../api/authApi';
 import {
@@ -36,7 +42,9 @@ import {
   deleteGoalApi,
   deleteProgramApi,
   getChildProgramSpeciality,
+  getProgramServicesApi,
 } from '../../api/therapist/api';
+import GoalSuggestionInput from '../../components/GoalSuggestionInput';
 import { AuthContext } from '../../context/AuthContext';
 import {
   colors,
@@ -66,6 +74,7 @@ const mergeUnique = (previous, incoming, idKey) => {
 };
 
 export default function ProgramBuilderScreen({ navigation }) {
+  const insets = useSafeAreaInsets();
   const [therapists, setTherapists] = useState([]);
   const [children, setChildren] = useState([]);
   const [selectedTherapist, setSelectedTherapist] = useState(null);
@@ -84,12 +93,37 @@ export default function ProgramBuilderScreen({ navigation }) {
   const [searchQuery, setSearchQuery] = useState("");
   const [services, setServices] = useState([]);
   const [programModalVisible, setProgramModalVisible] = useState(false);
+  const [selectedServiceForModal, setSelectedServiceForModal] = useState(null);
+  const [newProgramDescription, setNewProgramDescription] = useState("");
+  const [newProgramGoals, setNewProgramGoals] = useState([]);
+  const [newProgramGoalDraft, setNewProgramGoalDraft] = useState("");
   const [goalInputText, setGoalInputText] = useState({});
   const [activeGoalInputProgramId, setActiveGoalInputProgramId] = useState(null);
   const [savingProgram, setSavingProgram] = useState(false);
   const [savingGoalId, setSavingGoalId] = useState(null);
   const [refreshVersion, setRefreshVersion] = useState(0);
   const [loginLoading, setLoginLoading] = useState(false);
+
+  // Pending / Approved / Rejected Review State
+  const [pendingCount, setPendingCount] = useState(0);
+  const [reviewCounts, setReviewCounts] = useState({
+    pending: 0,
+    approved: 0,
+    rejected: 0,
+  });
+  const [pendingModalVisible, setPendingModalVisible] = useState(false);
+  const [reviewTab, setReviewTab] = useState("pending");
+  const [reviewSearch, setReviewSearch] = useState("");
+  const [pendingPrograms, setPendingPrograms] = useState([]);
+  const [reviewPage, setReviewPage] = useState(1);
+  const [reviewHasMore, setReviewHasMore] = useState(false);
+  const [loadingPending, setLoadingPending] = useState(false);
+  const [loadingMoreReview, setLoadingMoreReview] = useState(false);
+  const [refreshingReview, setRefreshingReview] = useState(false);
+  const [reviewActionId, setReviewActionId] = useState(null);
+  const [rejectTargetProgram, setRejectTargetProgram] = useState(null);
+  const [rejectionReasonText, setRejectionReasonText] = useState("");
+  const reviewRequestRef = useRef(0);
 
   const therapistRequestRef = useRef(0);
   const childRequestRef = useRef(0);
@@ -262,8 +296,8 @@ export default function ProgramBuilderScreen({ navigation }) {
 
     (async () => {
       try {
-        const response = await getServices({ search: "" });
-        if (active) setServices((response?.data || []).filter((service) => service.isActive === true));
+        const response = await getProgramServicesApi();
+        if (active) setServices((response?.data || []).filter((service) => service.isActive !== false));
       } catch (error) {
         console.error("Fetch services:", error);
       }
@@ -273,6 +307,207 @@ export default function ProgramBuilderScreen({ navigation }) {
       active = false;
     };
   }, []);
+
+  const fetchPendingCount = useCallback(async () => {
+    try {
+      const res = await getPendingProgramsCountApi();
+      if (res?.success) {
+        setPendingCount(Number(res.pendingCount || 0));
+      }
+    } catch (error) {
+      console.log("Fetch pending count:", error?.response?.data?.message || error.message);
+    }
+  }, []);
+
+  const fetchPendingPrograms = useCallback(
+    async ({
+      tab = "pending",
+      page = 1,
+      search = "",
+      append = false,
+      isRefresh = false,
+    } = {}) => {
+      const reqId = ++reviewRequestRef.current;
+      if (append) {
+        setLoadingMoreReview(true);
+      } else if (isRefresh) {
+        setRefreshingReview(true);
+      } else {
+        setLoadingPending(true);
+      }
+      try {
+        const res = await getPendingProgramsApi({
+          status: tab,
+          page,
+          limit: 10,
+          search: String(search || "").trim(),
+        });
+        if (reqId !== reviewRequestRef.current) return;
+        if (res?.success) {
+          const list = Array.isArray(res.data) ? res.data : [];
+          setPendingPrograms((prev) =>
+            append ? mergeUnique(prev, list, "_id") : list
+          );
+          setReviewPage(Number(res?.pagination?.page || page));
+          setReviewHasMore(Boolean(res?.pagination?.hasMore));
+          if (res.counts) {
+            setReviewCounts(res.counts);
+            setPendingCount(Number(res.counts.pending || 0));
+          } else if (tab === "pending" && !append) {
+            setPendingCount(list.length);
+          }
+        }
+      } catch (error) {
+        if (reqId === reviewRequestRef.current) {
+          Alert.alert("Error", error?.response?.data?.message || "Failed to load programs.");
+        }
+      } finally {
+        if (reqId === reviewRequestRef.current) {
+          setLoadingPending(false);
+          setLoadingMoreReview(false);
+          setRefreshingReview(false);
+        }
+      }
+    },
+    []
+  );
+
+  useEffect(() => {
+    fetchPendingCount();
+  }, [refreshVersion, fetchPendingCount]);
+
+  useEffect(() => {
+    if (!pendingModalVisible) return undefined;
+    const timer = setTimeout(() => {
+      fetchPendingPrograms({
+        tab: reviewTab,
+        page: 1,
+        search: reviewSearch,
+        append: false,
+      });
+    }, reviewSearch.trim() ? 300 : 0);
+    return () => clearTimeout(timer);
+  }, [pendingModalVisible, reviewTab, reviewSearch, fetchPendingPrograms]);
+
+  const openPendingModal = (initialTab = "pending") => {
+    setRejectTargetProgram(null);
+    setRejectionReasonText("");
+    setReviewSearch("");
+    setReviewPage(1);
+    setReviewHasMore(false);
+    setReviewTab(initialTab);
+    setPendingModalVisible(true);
+  };
+
+  const handleSwitchReviewTab = (tab) => {
+    setRejectTargetProgram(null);
+    setRejectionReasonText("");
+    setPendingPrograms([]);
+    setReviewPage(1);
+    setReviewHasMore(false);
+    setReviewTab(tab);
+  };
+
+  const handleRefreshReview = () => {
+    fetchPendingPrograms({
+      tab: reviewTab,
+      page: 1,
+      search: reviewSearch,
+      append: false,
+      isRefresh: true,
+    });
+  };
+
+  const handleLoadMoreReview = () => {
+    if (loadingPending || loadingMoreReview || !reviewHasMore) return;
+    fetchPendingPrograms({
+      tab: reviewTab,
+      page: reviewPage + 1,
+      search: reviewSearch,
+      append: true,
+    });
+  };
+
+  const handleApprovePending = async (program) => {
+    const pid = String(program._id);
+    if (reviewActionId) return;
+    setReviewActionId(pid);
+    try {
+      const res = await approveProgramRequestApi(pid);
+      if (res?.success) {
+        const wasStatus = program.approvalStatus || "pending";
+        setPendingPrograms((prev) => prev.filter((item) => String(item._id) !== pid));
+        setReviewCounts((prev) => ({
+          ...prev,
+          [wasStatus]: Math.max(Number(prev[wasStatus] || 0) - 1, 0),
+          approved: Number(prev.approved || 0) + 1,
+        }));
+        if (wasStatus === "pending") {
+          setPendingCount((prev) => Math.max(prev - 1, 0));
+        }
+        if (
+          selectedAssignment &&
+          String(program.userId?._id || program.userId) === String(selectedAssignment.childId) &&
+          String(program.therapistId?._id || program.therapistId) === String(selectedAssignment.therapistId)
+        ) {
+          fetchProgramsForChild(selectedAssignment.childId, selectedAssignment.therapistId);
+        }
+        Alert.alert("Approved", `"${program.programName}" has been approved and added to Program Builder.`);
+      } else {
+        Alert.alert("Error", res?.message || "Failed to approve program.");
+      }
+    } catch (error) {
+      Alert.alert("Error", error?.response?.data?.message || "Failed to approve program.");
+    } finally {
+      setReviewActionId(null);
+    }
+  };
+
+  const handleConfirmRejectPending = async () => {
+    if (!rejectTargetProgram || reviewActionId) return;
+    const reason = rejectionReasonText.trim();
+    if (!reason) {
+      Alert.alert("Reason Required", "Please enter a reason for rejection so the therapist can revise it.");
+      return;
+    }
+    const pid = String(rejectTargetProgram._id);
+    setReviewActionId(pid);
+    try {
+      const res = await rejectProgramRequestApi(pid, reason);
+      if (res?.success) {
+        const wasStatus = rejectTargetProgram.approvalStatus || "pending";
+        setPendingPrograms((prev) => prev.filter((item) => String(item._id) !== pid));
+        setReviewCounts((prev) => ({
+          ...prev,
+          [wasStatus]: Math.max(Number(prev[wasStatus] || 0) - 1, 0),
+          rejected: Number(prev.rejected || 0) + 1,
+        }));
+        if (wasStatus === "pending") {
+          setPendingCount((prev) => Math.max(prev - 1, 0));
+        }
+        setRejectTargetProgram(null);
+        setRejectionReasonText("");
+        Alert.alert("Rejected", "Program rejected and sent back to therapist with your reason.");
+      } else {
+        Alert.alert("Error", res?.message || "Failed to reject program.");
+      }
+    } catch (error) {
+      Alert.alert("Error", error?.response?.data?.message || "Failed to reject program.");
+    } finally {
+      setReviewActionId(null);
+    }
+  };
+
+  const filteredReviewPrograms = useMemo(() => {
+    const q = reviewSearch.trim().toLowerCase();
+    if (!q) return pendingPrograms;
+    return pendingPrograms.filter((p) => {
+      const progName = String(p.programName || "").toLowerCase();
+      const childName = String(p.child?.fullName || "").toLowerCase();
+      const therapistName = String(p.therapist?.fullName || "").toLowerCase();
+      return progName.includes(q) || childName.includes(q) || therapistName.includes(q);
+    });
+  }, [pendingPrograms, reviewSearch]);
 
   const selectTherapist = (therapist) => {
     ++childRequestRef.current;
@@ -304,10 +539,54 @@ export default function ProgramBuilderScreen({ navigation }) {
     }
   }, []);
 
-  const handleAddProgram = async (department) => {
-    if (!selectedAssignment || savingProgram) {
-      if (!selectedAssignment) Alert.alert("Select Child", "Please select a therapist and child first.");
+  const openAddProgramModal = () => {
+    if (!selectedAssignment) {
+      Alert.alert("Select Child", "Please select a therapist and child first.");
       return;
+    }
+    setSelectedServiceForModal(null);
+    setNewProgramDescription("");
+    setNewProgramGoals([]);
+    setNewProgramGoalDraft("");
+    setProgramModalVisible(true);
+  };
+
+  const closeAddProgramModal = () => {
+    setProgramModalVisible(false);
+    setSelectedServiceForModal(null);
+    setNewProgramDescription("");
+    setNewProgramGoals([]);
+    setNewProgramGoalDraft("");
+  };
+
+  const handleAddDraftGoalToNewProgram = (rawTitle) => {
+    const clean = String(rawTitle || "").trim();
+    if (!clean) return;
+    const exists = newProgramGoals.some(
+      (g) => g.trim().toLowerCase() === clean.toLowerCase()
+    );
+    if (exists) {
+      setNewProgramGoalDraft("");
+      return;
+    }
+    setNewProgramGoals((prev) => [...prev, clean]);
+    setNewProgramGoalDraft("");
+  };
+
+  const handleRemoveDraftGoal = (index) => {
+    setNewProgramGoals((prev) => prev.filter((_, i) => i !== index));
+  };
+
+  const handleCreateProgramWithGoals = async () => {
+    if (!selectedAssignment || !selectedServiceForModal || savingProgram) return;
+
+    const finalGoals = [...newProgramGoals];
+    const pendingDraft = newProgramGoalDraft.trim();
+    if (
+      pendingDraft &&
+      !finalGoals.some((g) => g.trim().toLowerCase() === pendingDraft.toLowerCase())
+    ) {
+      finalGoals.push(pendingDraft);
     }
 
     setSavingProgram(true);
@@ -316,13 +595,14 @@ export default function ProgramBuilderScreen({ navigation }) {
       const response = await AddPrograms({
         therapistId: selectedAssignment.therapistId,
         childId: selectedAssignment.childId,
-        programName: department.title || department.label || "Untitled Program",
-        description: "describe behavior, engagement,",
-        goals: [],
+        serviceId: selectedServiceForModal._id || selectedServiceForModal.id || null,
+        programName: selectedServiceForModal.label || selectedServiceForModal.title || "Untitled Program",
+        description: newProgramDescription.trim(),
+        goals: finalGoals,
       });
 
       if (response?.success) {
-        setProgramModalVisible(false);
+        closeAddProgramModal();
         await fetchProgramsForChild(selectedAssignment.childId, selectedAssignment.therapistId);
       } else {
         Alert.alert("Error", response?.message || "Failed to add program.");
@@ -383,8 +663,10 @@ export default function ProgramBuilderScreen({ navigation }) {
     }
   };
 
-  const handleSaveGoal = async (programId) => {
-    const title = (goalInputText[programId] || "").trim();
+  const handleSaveGoal = async (programId, explicitTitle = null) => {
+    const title = String(
+      explicitTitle !== null ? explicitTitle : (goalInputText[programId] || "")
+    ).trim();
     if (!title || savingGoalId) return;
     setSavingGoalId(programId);
 
@@ -396,11 +678,9 @@ export default function ProgramBuilderScreen({ navigation }) {
           prev.map((program) => String(program._id || program.id) === String(programId) ? response.program : program)
         );
         setGoalInputText((prev) => ({ ...prev, [programId]: "" }));
-        setActiveGoalInputProgramId(null);
       } else if (response?.success && selectedAssignment) {
         await fetchProgramsForChild(selectedAssignment.childId, selectedAssignment.therapistId);
         setGoalInputText((prev) => ({ ...prev, [programId]: "" }));
-        setActiveGoalInputProgramId(null);
       } else Alert.alert("Error", response?.message || "Failed to save goal.");
     } catch (error) {
       Alert.alert("Error", error?.response?.data?.message || "Failed to save goal.");
@@ -448,14 +728,37 @@ export default function ProgramBuilderScreen({ navigation }) {
     <View style={[styles.mainContainer, commonStyles.container]}>
       <ScrollView
         style={styles.scrollArea}
-        contentContainerStyle={styles.scrollContent}
+        contentContainerStyle={[
+          styles.scrollContent,
+          { paddingBottom: 30 + insets.bottom },
+        ]}
         keyboardShouldPersistTaps="handled"
         showsVerticalScrollIndicator={false}
         refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor="#004E9F" />}
       >
         <View style={styles.headerBanner}>
-          <Text style={styles.bannerTitle}>Program Builder</Text>
-          <Text style={styles.bannerSubtitle}>Manage therapist and child programs</Text>
+          <View style={styles.headerBannerLeft}>
+            <Text style={styles.bannerTitle} numberOfLines={1}>
+              Program Builder
+            </Text>
+            <Text style={styles.bannerSubtitle} numberOfLines={2}>
+              Manage therapist and child programs
+            </Text>
+          </View>
+
+          <TouchableOpacity
+            style={styles.pendingHeaderBtn}
+            activeOpacity={0.8}
+            onPress={() => openPendingModal("pending")}
+          >
+            <View style={styles.pendingBtnContent}>
+              <Feather name="clock" size={fontSize(14)} color="#FFFFFF" />
+              <Text style={styles.pendingHeaderBtnText} numberOfLines={1}>
+                Pending{pendingCount > 0 ? ` (${pendingCount})` : ""}
+              </Text>
+            </View>
+            {pendingCount > 0 && <View style={styles.pendingRedDot} />}
+          </TouchableOpacity>
         </View>
 
         <View style={styles.selectorSection}>
@@ -656,7 +959,7 @@ export default function ProgramBuilderScreen({ navigation }) {
             <TouchableOpacity
               style={[styles.addProgramBtn, !selectedAssignment && styles.disabledButton]}
               disabled={!selectedAssignment}
-              onPress={() => setProgramModalVisible(true)}
+              onPress={openAddProgramModal}
             >
               <Text style={styles.addProgramText}>Add program</Text>
             </TouchableOpacity>
@@ -714,29 +1017,44 @@ export default function ProgramBuilderScreen({ navigation }) {
                   })}
 
                   {activeGoalInputProgramId === programId && (
-                    <View style={styles.goalInputRow}>
-                      <TextInput
-                        style={styles.goalTextInput}
-                        placeholder="Enter goal title..."
-                        placeholderTextColor="#94A3B8"
+                    <View style={styles.goalSuggestionWrapper}>
+                      <GoalSuggestionInput
+                        serviceName={program.programName || program.title || ""}
+                        serviceId={program.serviceId || ""}
                         value={goalInputText[programId] || ""}
-                        onChangeText={(text) => setGoalInputText((prev) => ({ ...prev, [programId]: text }))}
+                        onChangeText={(text) =>
+                          setGoalInputText((prev) => ({ ...prev, [programId]: text }))
+                        }
+                        onAddGoal={(title) => handleSaveGoal(programId, title)}
+                        existingGoals={goals}
+                        saving={savingGoalId === programId}
+                        placeholder="Type a goal or tap a suggestion..."
+                        addButtonLabel="Add"
+                        theme="light"
                       />
-
-                      <TouchableOpacity
-                        style={styles.saveGoalBtn}
-                        disabled={Boolean(savingGoalId)}
-                        onPress={() => handleSaveGoal(programId)}
-                      >
-                        <Text style={styles.saveGoalBtnText}>{savingGoalId === programId ? "Saving..." : "Add"}</Text>
-                      </TouchableOpacity>
                     </View>
                   )}
 
-                  <TouchableOpacity style={styles.addGoalBtn} onPress={() => setActiveGoalInputProgramId(programId)}>
-                    <Feather name="plus-circle" size={18} color="#8BF6D9" />
+                  <TouchableOpacity
+                    style={[
+                      styles.addGoalBtn,
+                      activeGoalInputProgramId === programId && styles.addGoalBtnClose,
+                    ]}
+                    onPress={() =>
+                      setActiveGoalInputProgramId((prev) =>
+                        prev === programId ? null : programId
+                      )
+                    }
+                  >
+                    <Feather
+                      name={activeGoalInputProgramId === programId ? "check-circle" : "plus-circle"}
+                      size={18}
+                      color="#8BF6D9"
+                    />
 
-                    <Text style={styles.addGoalBtnText}>Add Another Goal</Text>
+                    <Text style={styles.addGoalBtnText}>
+                      {activeGoalInputProgramId === programId ? "Done Adding Goals" : "Add Another Goal"}
+                    </Text>
                   </TouchableOpacity>
                 </View>
               );
@@ -744,46 +1062,487 @@ export default function ProgramBuilderScreen({ navigation }) {
         </View>
       </ScrollView>
 
+      {/* Add Program Modal (Step 1: Select Service -> Step 2: Add Goals manually or via Suggestions) */}
       <Modal
         visible={programModalVisible}
         transparent
         animationType="fade"
-        onRequestClose={() => setProgramModalVisible(false)}
+        onRequestClose={closeAddProgramModal}
       >
-        <TouchableWithoutFeedback onPress={() => setProgramModalVisible(false)}>
-          <View style={styles.modalOverlay}>
-            <TouchableWithoutFeedback>
-              <View style={styles.modalContent}>
-                <View style={styles.modalHeader}>
-                  <Text style={styles.modalTitle}>Select Department</Text>
+        <KeyboardAvoidingView
+          style={styles.modalOverlay}
+          behavior={Platform.OS === "ios" ? "padding" : undefined}
+        >
+          <View style={styles.modalContentLarge}>
+            <View style={styles.modalHeader}>
+              <Text style={styles.modalTitle} numberOfLines={1}>
+                {selectedServiceForModal ? "Configure Program & Goals" : "Select Therapy / Service"}
+              </Text>
 
-                  <TouchableOpacity onPress={() => setProgramModalVisible(false)}>
-                    <Feather name="x" size={20} color="#64748B" />
+              <TouchableOpacity onPress={closeAddProgramModal}>
+                <Feather name="x" size={20} color="#64748B" />
+              </TouchableOpacity>
+            </View>
+
+            {!selectedServiceForModal ? (
+              <ScrollView style={{ maxHeight: hp(360) }} keyboardShouldPersistTaps="handled">
+                {services.map((department) => (
+                  <TouchableOpacity
+                    key={String(department._id || department.id)}
+                    style={styles.modalOption}
+                    onPress={() => setSelectedServiceForModal(department)}
+                  >
+                    <Text style={styles.modalOptionText} numberOfLines={1}>
+                      {department.label || department.title}
+                    </Text>
+                    <Feather name="chevron-right" size={18} color="#00725E" />
+                  </TouchableOpacity>
+                ))}
+
+                {services.length === 0 && (
+                  <Text style={styles.emptyText}>No active services available.</Text>
+                )}
+              </ScrollView>
+            ) : (
+              <ScrollView
+                style={{ maxHeight: hp(500) }}
+                keyboardShouldPersistTaps="handled"
+                showsVerticalScrollIndicator={false}
+              >
+                <View style={styles.selectedServiceBanner}>
+                  <View style={{ flex: 1, minWidth: 0 }}>
+                    <Text style={styles.selectedServiceLabel}>Selected Service</Text>
+                    <Text style={styles.selectedServiceName} numberOfLines={1}>
+                      {selectedServiceForModal.label || selectedServiceForModal.title}
+                    </Text>
+                  </View>
+                  <TouchableOpacity
+                    style={styles.changeSvcChip}
+                    onPress={() => {
+                      setSelectedServiceForModal(null);
+                      setNewProgramGoals([]);
+                      setNewProgramGoalDraft("");
+                    }}
+                  >
+                    <Text style={styles.changeSvcChipText}>Change</Text>
                   </TouchableOpacity>
                 </View>
 
-                <ScrollView style={{ maxHeight: 300 }} keyboardShouldPersistTaps="handled">
-                  {services.map((department) => (
-                    <TouchableOpacity
-                      key={String(department.id)}
-                      style={styles.modalOption}
-                      disabled={savingProgram}
-                      onPress={() => handleAddProgram(department)}
-                    >
-                      <Text style={styles.modalOptionText}>{department.label || department.title}</Text>
+                <Text style={styles.modalFieldLabel}>Description (Optional)</Text>
+                <TextInput
+                  style={styles.modalTextArea}
+                  placeholder="Describe program focus, behavior, engagement..."
+                  placeholderTextColor="#94A3B8"
+                  multiline
+                  value={newProgramDescription}
+                  onChangeText={setNewProgramDescription}
+                />
 
-                      {savingProgram
-                        ? <ActivityIndicator size="small" />
-                        : <Feather name="plus" size={18} color="#00725E" />}
-                    </TouchableOpacity>
-                  ))}
+                <Text style={styles.modalFieldLabel}>
+                  Goals ({newProgramGoals.length} added)
+                </Text>
 
-                  {services.length === 0 && <Text style={styles.emptyText}>No active departments available.</Text>}
-                </ScrollView>
-              </View>
-            </TouchableWithoutFeedback>
+                {newProgramGoals.length > 0 && (
+                  <View style={styles.addedGoalsList}>
+                    {newProgramGoals.map((goalTitle, idx) => (
+                      <View key={`${goalTitle}-${idx}`} style={styles.addedGoalChip}>
+                        <Text style={styles.addedGoalChipText}>{idx + 1}. {goalTitle}</Text>
+                        <TouchableOpacity
+                          onPress={() => handleRemoveDraftGoal(idx)}
+                          hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                        >
+                          <Feather name="x-circle" size={16} color="#BA1A1A" />
+                        </TouchableOpacity>
+                      </View>
+                    ))}
+                  </View>
+                )}
+
+                <GoalSuggestionInput
+                  serviceName={selectedServiceForModal.label || selectedServiceForModal.title || ""}
+                  serviceId={selectedServiceForModal._id || selectedServiceForModal.id || ""}
+                  value={newProgramGoalDraft}
+                  onChangeText={setNewProgramGoalDraft}
+                  onAddGoal={handleAddDraftGoalToNewProgram}
+                  existingGoals={newProgramGoals}
+                  saving={savingProgram}
+                  placeholder="Type a goal or tap a suggestion..."
+                  addButtonLabel="Add"
+                  theme="light"
+                />
+
+                <TouchableOpacity
+                  style={[styles.modalSubmitBtn, savingProgram && styles.disabledButton]}
+                  disabled={savingProgram}
+                  onPress={handleCreateProgramWithGoals}
+                >
+                  {savingProgram ? (
+                    <ActivityIndicator size="small" color="#FFFFFF" />
+                  ) : (
+                    <Text style={styles.modalSubmitBtnText}>Create Program</Text>
+                  )}
+                </TouchableOpacity>
+              </ScrollView>
+            )}
           </View>
-        </TouchableWithoutFeedback>
+        </KeyboardAvoidingView>
+      </Modal>
+
+      {/* Program Approvals & Status Review Modal (Pending / Approved / Rejected) */}
+      <Modal
+        visible={pendingModalVisible}
+        transparent
+        animationType="slide"
+        onRequestClose={() => {
+          setPendingModalVisible(false);
+          setRejectTargetProgram(null);
+        }}
+      >
+        <KeyboardAvoidingView
+          style={styles.modalOverlay}
+          behavior={Platform.OS === "ios" ? "padding" : undefined}
+        >
+          <View style={styles.modalContentLarge}>
+            <View style={styles.modalHeader}>
+              <View style={{ flex: 1, minWidth: 0 }}>
+                <Text style={styles.modalTitle} numberOfLines={1}>
+                  Program Requests &amp; Status
+                </Text>
+                <Text style={styles.modalSubtitle} numberOfLines={1}>
+                  Review pending, approved &amp; rejected programs
+                </Text>
+              </View>
+              <TouchableOpacity
+                onPress={() => {
+                  setPendingModalVisible(false);
+                  setRejectTargetProgram(null);
+                }}
+              >
+                <Feather name="x" size={20} color="#64748B" />
+              </TouchableOpacity>
+            </View>
+
+            {/* Segmented Status Tabs */}
+            {!rejectTargetProgram && (
+              <>
+                <View style={styles.reviewTabsRow}>
+                  {[
+                    { key: "pending", label: "Pending" },
+                    { key: "approved", label: "Approved" },
+                    { key: "rejected", label: "Rejected" },
+                  ].map((t) => {
+                    const active = reviewTab === t.key;
+                    const count = Number(reviewCounts[t.key] || 0);
+                    return (
+                      <TouchableOpacity
+                        key={t.key}
+                        style={[styles.reviewTabBtn, active && styles.reviewTabBtnActive]}
+                        activeOpacity={0.8}
+                        onPress={() => handleSwitchReviewTab(t.key)}
+                      >
+                        <Text
+                          style={[
+                            styles.reviewTabText,
+                            active && styles.reviewTabTextActive,
+                          ]}
+                          numberOfLines={1}
+                        >
+                          {t.label} ({count})
+                        </Text>
+                        {t.key === "pending" && count > 0 && (
+                          <View style={styles.reviewTabDot} />
+                        )}
+                      </TouchableOpacity>
+                    );
+                  })}
+                </View>
+
+                <View style={styles.reviewSearchBox}>
+                  <Feather name="search" size={15} color="#94A3B8" />
+                  <TextInput
+                    style={styles.reviewSearchInput}
+                    placeholder="Search child, therapist, or service..."
+                    placeholderTextColor="#94A3B8"
+                    value={reviewSearch}
+                    onChangeText={setReviewSearch}
+                  />
+                  {!!reviewSearch && (
+                    <TouchableOpacity onPress={() => setReviewSearch("")}>
+                      <Feather name="x" size={15} color="#94A3B8" />
+                    </TouchableOpacity>
+                  )}
+                </View>
+              </>
+            )}
+
+            {rejectTargetProgram ? (
+              <View style={styles.rejectBox}>
+                <Text style={styles.rejectTitle}>
+                  Reject "{rejectTargetProgram.programName}"?
+                </Text>
+                <Text style={styles.rejectSub}>
+                  Child: {rejectTargetProgram.child?.fullName || "Child"} · Therapist:{" "}
+                  {rejectTargetProgram.therapist?.fullName || "Therapist"}
+                </Text>
+
+                <Text style={styles.modalFieldLabel}>Reason for Rejection *</Text>
+                <TextInput
+                  style={[styles.modalTextArea, { minHeight: hp(86) }]}
+                  placeholder="Explain what needs correction so the therapist can revise and resubmit..."
+                  placeholderTextColor="#94A3B8"
+                  multiline
+                  value={rejectionReasonText}
+                  onChangeText={setRejectionReasonText}
+                />
+
+                <View style={styles.rejectActionsRow}>
+                  <TouchableOpacity
+                    style={styles.cancelRejectBtn}
+                    onPress={() => {
+                      setRejectTargetProgram(null);
+                      setRejectionReasonText("");
+                    }}
+                  >
+                    <Text style={styles.cancelRejectBtnText}>Back</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    style={[
+                      styles.confirmRejectBtn,
+                      Boolean(reviewActionId) && styles.disabledButton,
+                    ]}
+                    disabled={Boolean(reviewActionId)}
+                    onPress={handleConfirmRejectPending}
+                  >
+                    {reviewActionId === String(rejectTargetProgram._id) ? (
+                      <ActivityIndicator size="small" color="#FFFFFF" />
+                    ) : (
+                      <Text style={styles.confirmRejectBtnText}>Confirm Reject</Text>
+                    )}
+                  </TouchableOpacity>
+                </View>
+              </View>
+            ) : loadingPending ? (
+              <ActivityIndicator style={{ marginVertical: 28 }} color={colors.primary} />
+            ) : filteredReviewPrograms.length === 0 ? (
+              <View style={styles.emptyPendingBox}>
+                <Feather
+                  name={
+                    reviewTab === "pending"
+                      ? "check-circle"
+                      : reviewTab === "approved"
+                        ? "folder"
+                        : "slash"
+                  }
+                  size={32}
+                  color={reviewTab === "pending" ? "#059669" : "#94A3B8"}
+                />
+                <Text style={styles.emptyPendingTitle}>
+                  {reviewTab === "pending"
+                    ? "All Caught Up"
+                    : reviewTab === "approved"
+                      ? "No Approved Programs"
+                      : "No Rejected Programs"}
+                </Text>
+                <Text style={styles.emptyText}>
+                  {reviewSearch.trim()
+                    ? "No programs match your search."
+                    : reviewTab === "pending"
+                      ? "No pending therapist program requests right now."
+                      : reviewTab === "approved"
+                        ? "Approved programs will appear here."
+                        : "Rejected program requests will appear here."}
+                </Text>
+              </View>
+            ) : (
+              <ScrollView
+                style={{ maxHeight: hp(440) }}
+                showsVerticalScrollIndicator={false}
+                keyboardShouldPersistTaps="handled"
+                refreshControl={
+                  <RefreshControl
+                    refreshing={refreshingReview}
+                    onRefresh={handleRefreshReview}
+                    tintColor={colors.primary}
+                  />
+                }
+              >
+                {filteredReviewPrograms.map((prog) => {
+                  const pid = String(prog._id);
+                  const isBusy = reviewActionId === pid;
+                  const goalsList = prog.programGoals || [];
+                  const status = prog.approvalStatus || "approved";
+
+                  return (
+                    <View key={pid} style={styles.pendingCard}>
+                      <View style={styles.pendingCardTop}>
+                        <Text style={styles.pendingProgName} numberOfLines={2}>
+                          {prog.programName}
+                        </Text>
+
+                        <View style={styles.pillGroup}>
+                          {status === "pending" && Number(prog.resubmittedCount || 0) > 0 && (
+                            <View style={styles.resubmittedPill}>
+                              <Text style={styles.resubmittedPillText}>Resubmitted</Text>
+                            </View>
+                          )}
+                          <View
+                            style={[
+                              styles.reviewStatusPill,
+                              status === "approved"
+                                ? styles.reviewStatusApproved
+                                : status === "rejected"
+                                  ? styles.reviewStatusRejected
+                                  : styles.reviewStatusPending,
+                            ]}
+                          >
+                            <Text
+                              style={[
+                                styles.reviewStatusPillText,
+                                status === "approved"
+                                  ? styles.reviewStatusApprovedText
+                                  : status === "rejected"
+                                    ? styles.reviewStatusRejectedText
+                                    : styles.reviewStatusPendingText,
+                              ]}
+                            >
+                              {status === "approved"
+                                ? "Approved"
+                                : status === "rejected"
+                                  ? "Rejected"
+                                  : "Pending"}
+                            </Text>
+                          </View>
+                        </View>
+                      </View>
+
+                      <View style={styles.pendingMetaRow}>
+                        <Feather name="user" size={13} color="#475569" />
+                        <Text style={styles.pendingMetaText} numberOfLines={1}>
+                          Therapist: {prog.therapist?.fullName || "Therapist"}
+                        </Text>
+                      </View>
+                      <View style={styles.pendingMetaRow}>
+                        <Feather name="smile" size={13} color="#475569" />
+                        <Text style={styles.pendingMetaText} numberOfLines={1}>
+                          Child: {prog.child?.fullName || "Child"}
+                        </Text>
+                      </View>
+                      {!!prog.createdByRole && (
+                        <View style={styles.pendingMetaRow}>
+                          <Feather name="tag" size={12} color="#64748B" />
+                          <Text style={styles.pendingMetaSubText} numberOfLines={1}>
+                            Created by {prog.createdByRole}
+                            {prog.reviewer?.fullName && status !== "pending"
+                              ? ` · Reviewed by ${prog.reviewer.fullName}`
+                              : ""}
+                          </Text>
+                        </View>
+                      )}
+
+                      {status === "rejected" && !!prog.rejectionReason && (
+                        <View style={styles.adminRejectionReasonBox}>
+                          <View style={styles.adminRejectionReasonHeader}>
+                            <Feather name="alert-circle" size={13} color="#BA1A1A" />
+                            <Text style={styles.adminRejectionReasonLabel}>
+                              Rejection Reason
+                            </Text>
+                          </View>
+                          <Text style={styles.adminRejectionReasonText}>
+                            {prog.rejectionReason}
+                          </Text>
+                        </View>
+                      )}
+
+                      {!!prog.description && (
+                        <Text style={styles.pendingDesc}>{prog.description}</Text>
+                      )}
+
+                      <Text style={styles.pendingGoalsHeading}>
+                        Goals ({goalsList.length})
+                      </Text>
+                      {goalsList.length === 0 ? (
+                        <Text style={styles.pendingNoGoals}>No goals added yet.</Text>
+                      ) : (
+                        <View style={styles.pendingGoalsList}>
+                          {goalsList.map((g, gi) => (
+                            <View key={String(g._id || gi)} style={styles.pendingGoalItem}>
+                              <View style={styles.pendingGoalDot} />
+                              <Text style={styles.pendingGoalText}>{g.title}</Text>
+                            </View>
+                          ))}
+                        </View>
+                      )}
+
+                      {status === "pending" && (
+                        <View style={styles.pendingActionRow}>
+                          <TouchableOpacity
+                            style={[styles.rejectBtn, isBusy && styles.disabledButton]}
+                            disabled={Boolean(reviewActionId)}
+                            onPress={() => {
+                              setRejectTargetProgram(prog);
+                              setRejectionReasonText("");
+                            }}
+                          >
+                            <Feather name="x" size={15} color="#BA1A1A" />
+                            <Text style={styles.rejectBtnText}>Reject</Text>
+                          </TouchableOpacity>
+
+                          <TouchableOpacity
+                            style={[styles.approveBtn, isBusy && styles.disabledButton]}
+                            disabled={Boolean(reviewActionId)}
+                            onPress={() => handleApprovePending(prog)}
+                          >
+                            {isBusy ? (
+                              <ActivityIndicator size="small" color="#FFFFFF" />
+                            ) : (
+                              <>
+                                <Feather name="check" size={15} color="#FFFFFF" />
+                                <Text style={styles.approveBtnText}>Approve</Text>
+                              </>
+                            )}
+                          </TouchableOpacity>
+                        </View>
+                      )}
+
+                      {status === "rejected" && (
+                        <View style={styles.pendingActionRow}>
+                          <TouchableOpacity
+                            style={[styles.approveBtn, isBusy && styles.disabledButton]}
+                            disabled={Boolean(reviewActionId)}
+                            onPress={() => handleApprovePending(prog)}
+                          >
+                            {isBusy ? (
+                              <ActivityIndicator size="small" color="#FFFFFF" />
+                            ) : (
+                              <>
+                                <Feather name="check" size={15} color="#FFFFFF" />
+                                <Text style={styles.approveBtnText}>Approve Now</Text>
+                              </>
+                            )}
+                          </TouchableOpacity>
+                        </View>
+                      )}
+                    </View>
+                  );
+                })}
+
+                {reviewHasMore && (
+                  <TouchableOpacity
+                    style={styles.reviewLoadMoreBtn}
+                    disabled={loadingMoreReview}
+                    onPress={handleLoadMoreReview}
+                  >
+                    {loadingMoreReview ? (
+                      <ActivityIndicator size="small" color={colors.primary} />
+                    ) : (
+                      <Text style={styles.reviewLoadMoreText}>Load More</Text>
+                    )}
+                  </TouchableOpacity>
+                )}
+              </ScrollView>
+            )}
+          </View>
+        </KeyboardAvoidingView>
       </Modal>
     </View>
   );
@@ -843,9 +1602,18 @@ const styles = StyleSheet.create({
 
   headerBanner: {
     backgroundColor: colors.primary,
-    paddingHorizontal: wp(20),
+    paddingHorizontal: wp(16),
     paddingVertical: hp(14),
     marginBottom: 18,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 12,
+  },
+
+  headerBannerLeft: {
+    flex: 1,
+    minWidth: 0,
   },
 
   bannerTitle: {
@@ -858,7 +1626,42 @@ const styles = StyleSheet.create({
     fontSize: fontSize(11),
     fontFamily: fonts.regular,
     color: colors.white,
-    marginTop: 5,
+    marginTop: 3,
+  },
+
+  pendingHeaderBtn: {
+    position: "relative",
+    backgroundColor: "rgba(255,255,255,0.16)",
+    borderWidth: 1,
+    borderColor: "rgba(255,255,255,0.35)",
+    borderRadius: 20,
+    paddingHorizontal: wp(12),
+    paddingVertical: hp(8),
+    flexShrink: 0,
+  },
+
+  pendingBtnContent: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+  },
+
+  pendingHeaderBtnText: {
+    fontSize: fontSize(12),
+    fontFamily: fonts.semiBold,
+    color: "#FFFFFF",
+  },
+
+  pendingRedDot: {
+    position: "absolute",
+    top: -3,
+    right: -2,
+    width: 11,
+    height: 11,
+    borderRadius: 6,
+    backgroundColor: "#EF4444",
+    borderWidth: 2,
+    borderColor: colors.primary,
   },
 
   selectorSection: {
@@ -1099,12 +1902,13 @@ const styles = StyleSheet.create({
     backgroundColor: "rgba(139,246,217,.2)",
     borderRadius: wp(10),
     paddingHorizontal: wp(14),
-    minHeight: hp(46),
-    maxHeight: hp(46),
+    paddingVertical: hp(10),
+    minHeight: hp(44),
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
-    marginBottom: 12,
+    gap: 10,
+    marginBottom: 10,
   },
 
   goalLeftRow: {
@@ -1220,6 +2024,524 @@ const styles = StyleSheet.create({
     fontSize: fontSize(14),
     fontFamily: fonts.regular,
     color: "#334155",
+  },
+
+  goalSuggestionWrapper: {
+    marginBottom: 12,
+  },
+
+  addGoalBtnClose: {
+    backgroundColor: "#0F4C81",
+  },
+
+  modalContentLarge: {
+    width: "100%",
+    maxHeight: "88%",
+    backgroundColor: "#FFFFFF",
+    borderRadius: wp(16),
+    padding: wp(16),
+    elevation: 6,
+  },
+
+  modalSubtitle: {
+    fontSize: fontSize(11.5),
+    fontFamily: fonts.regular,
+    color: "#64748B",
+    marginTop: 2,
+  },
+
+  selectedServiceBanner: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 10,
+    backgroundColor: "#EFF6FF",
+    borderWidth: 1,
+    borderColor: "#BFDBFE",
+    borderRadius: wp(12),
+    padding: wp(12),
+    marginBottom: 12,
+  },
+
+  selectedServiceLabel: {
+    fontSize: fontSize(10.5),
+    fontFamily: fonts.regular,
+    color: "#64748B",
+  },
+
+  selectedServiceName: {
+    fontSize: fontSize(14),
+    fontFamily: fonts.bold,
+    color: colors.primary,
+    marginTop: 2,
+  },
+
+  changeSvcChip: {
+    backgroundColor: "#FFFFFF",
+    borderWidth: 1,
+    borderColor: "#CBD5E1",
+    borderRadius: 16,
+    paddingHorizontal: wp(10),
+    paddingVertical: 5,
+    flexShrink: 0,
+  },
+
+  changeSvcChipText: {
+    fontSize: fontSize(11.5),
+    fontFamily: fonts.semiBold,
+    color: colors.primary,
+  },
+
+  modalFieldLabel: {
+    fontSize: fontSize(12.5),
+    fontFamily: fonts.semiBold,
+    color: "#334155",
+    marginBottom: 6,
+    marginTop: 4,
+  },
+
+  modalTextArea: {
+    width: "100%",
+    minHeight: hp(64),
+    backgroundColor: "#F8FAFC",
+    borderWidth: 1,
+    borderColor: "#CBD5E1",
+    borderRadius: wp(10),
+    paddingHorizontal: wp(12),
+    paddingVertical: hp(8),
+    fontSize: fontSize(13),
+    fontFamily: fonts.regular,
+    color: "#0F172A",
+    textAlignVertical: "top",
+    marginBottom: 12,
+  },
+
+  addedGoalsList: {
+    gap: 6,
+    marginBottom: 10,
+  },
+
+  addedGoalChip: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+    backgroundColor: "#E6FAF4",
+    borderWidth: 1,
+    borderColor: "#A7F3D0",
+    borderRadius: wp(10),
+    paddingHorizontal: wp(10),
+    paddingVertical: hp(8),
+  },
+
+  addedGoalChipText: {
+    flex: 1,
+    minWidth: 0,
+    fontSize: fontSize(12.5),
+    fontFamily: fonts.medium,
+    color: "#065F46",
+  },
+
+  modalSubmitBtn: {
+    marginTop: 14,
+    backgroundColor: "#00725E",
+    height: hp(46),
+    borderRadius: wp(12),
+    alignItems: "center",
+    justifyContent: "center",
+  },
+
+  modalSubmitBtnText: {
+    fontSize: fontSize(14),
+    fontFamily: fonts.bold,
+    color: "#FFFFFF",
+  },
+
+  emptyPendingBox: {
+    alignItems: "center",
+    paddingVertical: hp(28),
+  },
+
+  emptyPendingTitle: {
+    fontSize: fontSize(15),
+    fontFamily: fonts.bold,
+    color: "#0F172A",
+    marginTop: 10,
+  },
+
+  pendingCard: {
+    backgroundColor: "#F8FAFC",
+    borderWidth: 1,
+    borderColor: "#E2E8F0",
+    borderRadius: wp(14),
+    padding: wp(12),
+    marginBottom: 12,
+  },
+
+  pendingCardTop: {
+    flexDirection: "row",
+    alignItems: "flex-start",
+    justifyContent: "space-between",
+    gap: 8,
+    marginBottom: 6,
+  },
+
+  pendingProgName: {
+    flex: 1,
+    minWidth: 0,
+    fontSize: fontSize(14.5),
+    fontFamily: fonts.bold,
+    color: colors.primary,
+  },
+
+  resubmittedPill: {
+    backgroundColor: "#FEF3C7",
+    borderRadius: 12,
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+    flexShrink: 0,
+  },
+
+  resubmittedPillText: {
+    fontSize: fontSize(10),
+    fontFamily: fonts.semiBold,
+    color: "#B45309",
+  },
+
+  pendingMetaRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    marginBottom: 3,
+  },
+
+  pendingMetaText: {
+    flex: 1,
+    minWidth: 0,
+    fontSize: fontSize(12),
+    fontFamily: fonts.medium,
+    color: "#334155",
+  },
+
+  pendingDesc: {
+    fontSize: fontSize(12),
+    fontFamily: fonts.regular,
+    color: "#64748B",
+    marginTop: 6,
+    lineHeight: 17,
+  },
+
+  pendingGoalsHeading: {
+    fontSize: fontSize(12),
+    fontFamily: fonts.semiBold,
+    color: "#0F172A",
+    marginTop: 8,
+    marginBottom: 6,
+  },
+
+  pendingNoGoals: {
+    fontSize: fontSize(11.5),
+    fontFamily: fonts.regular,
+    color: "#94A3B8",
+    fontStyle: "italic",
+  },
+
+  pendingGoalsList: {
+    gap: 5,
+    marginBottom: 6,
+  },
+
+  pendingGoalItem: {
+    flexDirection: "row",
+    alignItems: "flex-start",
+    gap: 8,
+    backgroundColor: "#FFFFFF",
+    borderWidth: 1,
+    borderColor: "#E2E8F0",
+    borderRadius: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+  },
+
+  pendingGoalDot: {
+    width: 7,
+    height: 7,
+    borderRadius: 4,
+    backgroundColor: "#00725E",
+    marginTop: 5,
+    flexShrink: 0,
+  },
+
+  pendingGoalText: {
+    flex: 1,
+    minWidth: 0,
+    fontSize: fontSize(12),
+    fontFamily: fonts.regular,
+    color: "#0F172A",
+    lineHeight: 17,
+  },
+
+  pendingActionRow: {
+    flexDirection: "row",
+    gap: 10,
+    marginTop: 10,
+  },
+
+  rejectBtn: {
+    flex: 1,
+    height: hp(40),
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: "#FCA5A5",
+    backgroundColor: "#FEF2F2",
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 6,
+  },
+
+  rejectBtnText: {
+    fontSize: fontSize(13),
+    fontFamily: fonts.semiBold,
+    color: "#BA1A1A",
+  },
+
+  approveBtn: {
+    flex: 1,
+    height: hp(40),
+    borderRadius: 10,
+    backgroundColor: "#059669",
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 6,
+  },
+
+  approveBtnText: {
+    fontSize: fontSize(13),
+    fontFamily: fonts.semiBold,
+    color: "#FFFFFF",
+  },
+
+  rejectBox: {
+    paddingTop: 4,
+  },
+
+  rejectTitle: {
+    fontSize: fontSize(14.5),
+    fontFamily: fonts.bold,
+    color: "#0F172A",
+  },
+
+  rejectSub: {
+    fontSize: fontSize(12),
+    fontFamily: fonts.regular,
+    color: "#64748B",
+    marginTop: 3,
+    marginBottom: 10,
+  },
+
+  rejectActionsRow: {
+    flexDirection: "row",
+    gap: 10,
+    marginTop: 6,
+  },
+
+  cancelRejectBtn: {
+    flex: 1,
+    height: hp(42),
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: "#CBD5E1",
+    backgroundColor: "#F8FAFC",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+
+  cancelRejectBtnText: {
+    fontSize: fontSize(13),
+    fontFamily: fonts.semiBold,
+    color: "#334155",
+  },
+
+  confirmRejectBtn: {
+    flex: 1.4,
+    height: hp(42),
+    borderRadius: 10,
+    backgroundColor: "#DC2626",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+
+  confirmRejectBtnText: {
+    fontSize: fontSize(13),
+    fontFamily: fonts.semiBold,
+    color: "#FFFFFF",
+  },
+
+  reviewTabsRow: {
+    flexDirection: "row",
+    backgroundColor: "#E2E8F0",
+    borderRadius: wp(10),
+    padding: 3,
+    gap: 4,
+    marginBottom: 10,
+  },
+
+  reviewTabBtn: {
+    flex: 1,
+    minWidth: 0,
+    position: "relative",
+    paddingVertical: hp(8),
+    paddingHorizontal: wp(4),
+    borderRadius: wp(8),
+    alignItems: "center",
+    justifyContent: "center",
+  },
+
+  reviewTabBtnActive: {
+    backgroundColor: "#FFFFFF",
+    elevation: 1,
+  },
+
+  reviewTabText: {
+    fontSize: fontSize(11),
+    fontFamily: fonts.semiBold,
+    color: "#475569",
+  },
+
+  reviewTabTextActive: {
+    color: colors.primary,
+  },
+
+  reviewTabDot: {
+    position: "absolute",
+    top: 4,
+    right: 5,
+    width: 7,
+    height: 7,
+    borderRadius: 4,
+    backgroundColor: "#EF4444",
+  },
+
+  reviewSearchBox: {
+    flexDirection: "row",
+    alignItems: "center",
+    backgroundColor: "#F8FAFC",
+    borderWidth: 1,
+    borderColor: "#E2E8F0",
+    borderRadius: wp(10),
+    paddingHorizontal: wp(10),
+    height: hp(40),
+    gap: 8,
+    marginBottom: 10,
+  },
+
+  reviewSearchInput: {
+    flex: 1,
+    minWidth: 0,
+    fontSize: fontSize(12.5),
+    fontFamily: fonts.regular,
+    color: "#0F172A",
+    paddingVertical: 0,
+  },
+
+  pillGroup: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    flexShrink: 0,
+  },
+
+  reviewStatusPill: {
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+    borderRadius: 12,
+  },
+
+  reviewStatusPending: {
+    backgroundColor: "#FEF3C7",
+  },
+
+  reviewStatusApproved: {
+    backgroundColor: "#DCFCE7",
+  },
+
+  reviewStatusRejected: {
+    backgroundColor: "#FEE2E2",
+  },
+
+  reviewStatusPillText: {
+    fontSize: fontSize(10),
+    fontFamily: fonts.bold,
+  },
+
+  reviewStatusPendingText: {
+    color: "#B45309",
+  },
+
+  reviewStatusApprovedText: {
+    color: "#15803D",
+  },
+
+  reviewStatusRejectedText: {
+    color: "#B91C1C",
+  },
+
+  pendingMetaSubText: {
+    flex: 1,
+    minWidth: 0,
+    fontSize: fontSize(11),
+    fontFamily: fonts.regular,
+    color: "#64748B",
+  },
+
+  adminRejectionReasonBox: {
+    backgroundColor: "#FEF2F2",
+    borderWidth: 1,
+    borderColor: "#FECACA",
+    borderRadius: 10,
+    padding: 9,
+    marginTop: 6,
+    marginBottom: 4,
+  },
+
+  adminRejectionReasonHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    marginBottom: 3,
+  },
+
+  adminRejectionReasonLabel: {
+    fontSize: fontSize(11),
+    fontFamily: fonts.bold,
+    color: "#BA1A1A",
+  },
+
+  adminRejectionReasonText: {
+    fontSize: fontSize(12),
+    fontFamily: fonts.regular,
+    color: "#7F1D1D",
+    lineHeight: 16,
+  },
+
+  reviewLoadMoreBtn: {
+    paddingVertical: hp(11),
+    borderRadius: 10,
+    backgroundColor: "#EFF6FF",
+    borderWidth: 1,
+    borderColor: "#BFDBFE",
+    alignItems: "center",
+    justifyContent: "center",
+    marginTop: 4,
+    marginBottom: 8,
+  },
+
+  reviewLoadMoreText: {
+    fontSize: fontSize(12.5),
+    fontFamily: fonts.semiBold,
+    color: colors.primary,
   },
 
   loginTherapistBtn: {

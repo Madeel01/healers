@@ -34,33 +34,64 @@ const restorePackageOnMonthlySessions = async ({ childId, billingMonth, packageI
   const [year, month] = billingMonth.split("-").map(Number);
   const childObjId = new mongoose.Types.ObjectId(childId);
   const pkgObjId = new mongoose.Types.ObjectId(packageId);
-  const result = await Scheduling.updateMany(
-    {
-      year,
-      month,
-      appointments: {
-        $elemMatch: {
-          feeType: "per-month",
-          "children.childId": childObjId,
-          packageId: null,
+  const [childRes, legacyRes] = await Promise.all([
+    Scheduling.updateMany(
+      {
+        year,
+        month,
+        appointments: {
+          $elemMatch: {
+            "children.childId": childObjId,
+          },
         },
       },
-    },
-    {
-      $set: { "appointments.$[ap].packageId": pkgObjId },
-    },
-    {
-      arrayFilters: [
-        {
-          "ap.feeType": "per-month",
-          "ap.children.childId": childObjId,
-          "ap.packageId": null,
+      {
+        $set: { "appointments.$[ap].children.$[ch].packageId": pkgObjId },
+      },
+      {
+        arrayFilters: [
+          {
+            "ap.children.childId": childObjId,
+          },
+          {
+            "ch.childId": childObjId,
+            $or: [{ "ch.feeType": "per-month" }, { "ch.feeType": null }],
+            "ch.packageId": null,
+          },
+        ],
+        session,
+      }
+    ),
+    Scheduling.updateMany(
+      {
+        year,
+        month,
+        appointments: {
+          $elemMatch: {
+            feeType: "per-month",
+            "children.childId": childObjId,
+            "children.1": { $exists: false },
+            packageId: null,
+          },
         },
-      ],
-      session,
-    }
-  );
-  return result.modifiedCount || 0;
+      },
+      {
+        $set: { "appointments.$[ap].packageId": pkgObjId },
+      },
+      {
+        arrayFilters: [
+          {
+            "ap.feeType": "per-month",
+            "ap.children.childId": childObjId,
+            "ap.children.1": { $exists: false },
+            "ap.packageId": null,
+          },
+        ],
+        session,
+      }
+    ),
+  ]);
+  return Math.max(childRes.modifiedCount || 0, legacyRes.modifiedCount || 0);
 };
 
 const generateInvoiceNumber = async (session = null) => {
@@ -1005,37 +1036,67 @@ exports.updateInvoiceStatus = async (req, res) => {
       await existing.save({ session: dbSession });
       updatedInvoice = existing;
       const hasLinkedPackage = (existing.items || []).some((it) => Boolean(it.packageId));
-      // Remove packageId ONLY on that child's per-month sessions in that month
+      // Remove packageId ONLY on that child's per-month sessions in that month (multi-child safe)
       if (monthly && targetMonth && hasLinkedPackage) {
         const [year, month] = targetMonth.split("-").map(Number);
         const childObjId = new mongoose.Types.ObjectId(existing.childId);
 
-        await Scheduling.updateMany(
-          {
-            year,
-            month,
-            appointments: {
-              $elemMatch: {
-                feeType: "per-month",
-                "children.childId": childObjId,
-                packageId: { $ne: null },
+        await Promise.all([
+          Scheduling.updateMany(
+            {
+              year,
+              month,
+              appointments: {
+                $elemMatch: {
+                  "children.childId": childObjId,
+                },
               },
             },
-          },
-          {
-            $set: { "appointments.$[ap].packageId": null },
-          },
-          {
-            arrayFilters: [
-              {
-                "ap.feeType": "per-month",
-                "ap.children.childId": childObjId,
-                "ap.packageId": { $ne: null },
+            {
+              $set: { "appointments.$[ap].children.$[ch].packageId": null },
+            },
+            {
+              arrayFilters: [
+                {
+                  "ap.children.childId": childObjId,
+                },
+                {
+                  "ch.childId": childObjId,
+                  "ch.packageId": { $ne: null },
+                },
+              ],
+              session: dbSession,
+            }
+          ),
+          Scheduling.updateMany(
+            {
+              year,
+              month,
+              appointments: {
+                $elemMatch: {
+                  feeType: "per-month",
+                  "children.childId": childObjId,
+                  "children.1": { $exists: false },
+                  packageId: { $ne: null },
+                },
               },
-            ],
-            session: dbSession,
-          }
-        );
+            },
+            {
+              $set: { "appointments.$[ap].packageId": null },
+            },
+            {
+              arrayFilters: [
+                {
+                  "ap.feeType": "per-month",
+                  "ap.children.childId": childObjId,
+                  "ap.children.1": { $exists: false },
+                  "ap.packageId": { $ne: null },
+                },
+              ],
+              session: dbSession,
+            }
+          ),
+        ]);
       }
     });
 

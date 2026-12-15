@@ -78,7 +78,7 @@ const tint = (hex, amount = 0.85) => {
   );
 };
 
-const emptyForm = { label: "", color: PRESETS[0] };
+const emptyForm = { label: "", color: PRESETS[0], allowMultipleChildren: false };
 const LIMIT = 10;
 
 const STATUS_FILTERS = [
@@ -189,7 +189,11 @@ export default function ServiceManagementScreen({ navigation }) {
 
   const openEdit = (item) => {
     setEditing(item);
-    setForm({ label: item.label, color: item.color });
+    setForm({
+      label: item.label,
+      color: item.color,
+      allowMultipleChildren: Boolean(item.allowMultipleChildren),
+    });
     setIsFormOpen(true);
   };
 
@@ -204,6 +208,7 @@ export default function ServiceManagementScreen({ navigation }) {
         label: form.label.trim(),
         color: form.color,
         bg: tint(form.color),
+        allowMultipleChildren: Boolean(form.allowMultipleChildren),
       };
       const res = editing
         ? await updateService(editing.id, payload)
@@ -328,10 +333,18 @@ export default function ServiceManagementScreen({ navigation }) {
             style={[styles.card, !item.isActive && { opacity: 0.55 }]}
           >
             <View style={styles.cardTop}>
-              <View style={[styles.badge, { backgroundColor: item.bg }]}>
-                <Text style={[styles.badgeText, { color: item.color }]}>
-                  {item.label}
-                </Text>
+              <View style={styles.badgeRow}>
+                <View style={[styles.badge, { backgroundColor: item.bg }]}>
+                  <Text style={[styles.badgeText, { color: item.color }]}>
+                    {item.label}
+                  </Text>
+                </View>
+                {item.allowMultipleChildren && (
+                  <View style={styles.multiBadge}>
+                    <Feather name="users" size={fontSize(11)} color="#0369A1" />
+                    <Text style={styles.multiBadgeText}>Multi-Child</Text>
+                  </View>
+                )}
               </View>
               <View style={styles.actions}>
                 <TouchableOpacity
@@ -424,6 +437,36 @@ export default function ServiceManagementScreen({ navigation }) {
                 />
                 <Text style={styles.colorHex}>{form.color.toUpperCase()}</Text>
                 <Feather name="chevron-right" size={fontSize(18)} color="#64748B" />
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                style={styles.multiCheckRow}
+                onPress={() =>
+                  setForm((p) => ({
+                    ...p,
+                    allowMultipleChildren: !p.allowMultipleChildren,
+                  }))
+                }
+                activeOpacity={0.8}
+              >
+                <View
+                  style={[
+                    styles.multiCheckbox,
+                    form.allowMultipleChildren && styles.multiCheckboxOn,
+                  ]}
+                >
+                  {form.allowMultipleChildren && (
+                    <Feather name="check" size={fontSize(13)} color="#FFFFFF" />
+                  )}
+                </View>
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.multiCheckTitle}>
+                    Allow multiple children in a single session
+                  </Text>
+                  <Text style={styles.multiCheckSub}>
+                    Therapists assigned to this service can schedule multiple children in the same time slot.
+                  </Text>
+                </View>
               </TouchableOpacity>
 
               <Text style={styles.fieldLabel}>Preview</Text>
@@ -802,4 +845,64 @@ const styles = StyleSheet.create({
   statusChipOn: { backgroundColor: "#0B4A6F", borderColor: "#0B4A6F" },
   statusChipText: { fontSize: fontSize(12), fontFamily:fonts.medium, color: "#475569" },
   statusChipTextOn: { color: "#FFFFFF" },
+  badgeRow: {
+    flex: 1,
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: 8,
+    marginRight: 8,
+  },
+  multiBadge: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    paddingHorizontal: wp(10),
+    paddingVertical: hp(4),
+    borderRadius: wp(12),
+    backgroundColor: "#E0F2FE",
+  },
+  multiBadgeText: {
+    fontSize: fontSize(11),
+    fontFamily: fonts.semiBold,
+    color: "#0369A1",
+  },
+  multiCheckRow: {
+    flexDirection: "row",
+    alignItems: "flex-start",
+    gap: 10,
+    marginTop: 14,
+    padding: wp(12),
+    borderRadius: wp(12),
+    backgroundColor: "#F8FAFC",
+    borderWidth: 1,
+    borderColor: "#E2E8F0",
+  },
+  multiCheckbox: {
+    width: 20,
+    height: 20,
+    borderRadius: 6,
+    borderWidth: 1.5,
+    borderColor: "#94A3B8",
+    backgroundColor: "#FFFFFF",
+    alignItems: "center",
+    justifyContent: "center",
+    marginTop: 2,
+  },
+  multiCheckboxOn: {
+    backgroundColor: "#0B4A6F",
+    borderColor: "#0B4A6F",
+  },
+  multiCheckTitle: {
+    fontSize: fontSize(13),
+    fontFamily: fonts.semiBold,
+    color: "#0F172A",
+  },
+  multiCheckSub: {
+    fontSize: fontSize(11),
+    fontFamily: fonts.regular,
+    color: "#64748B",
+    marginTop: 2,
+    lineHeight: 16,
+  },
 });

@@ -285,6 +285,9 @@ exports.getChildFeedbackManagement = async (req, res) => {
       (
         schedule.appointments || []
       ).forEach((appointment) => {
+        if (["cancel", "postponed"].includes(appointment.sessionType)) {
+          return;
+        }
         const childEntry = (
           appointment.children || []
         ).find(
@@ -380,6 +383,9 @@ exports.getChildFeedbackManagement = async (req, res) => {
       (
         schedule.appointments || []
       ).forEach((appointment) => {
+        if (["cancel", "postponed"].includes(appointment.sessionType)) {
+          return;
+        }
         const childEntry = (
           appointment.children || []
         ).find(
@@ -2325,6 +2331,9 @@ exports.getChildUpcomingSessions = async (req, res) => {
 
       (schedule.appointments || []).forEach(
         (appointment) => {
+          if (["cancel", "postponed"].includes(appointment.sessionType)) {
+            return;
+          }
           const childEntry = (
             appointment.children || []
           ).find(
@@ -2375,6 +2384,8 @@ exports.getChildUpcomingSessions = async (req, res) => {
               || null,
             attendanceStatus: childEntry.attendance_status
               || "Pending",
+            childrenCount: (appointment.children || []).length,
+            isMultiChild: (appointment.children || []).length > 1,
             sessionDateTime,
           });
         },

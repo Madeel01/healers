@@ -33,11 +33,16 @@ const prettyFull = (k) =>
   fromKey(k).toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric", year: "numeric" });
 
 // aaj ka din; agar local time 6 PM ya us ke baad hai to kal se start
-const buildWeek = () => {
-  const now = new Date();
-  const offset = now.getHours() >= 18 ? 1 : 0;
+const buildWeek = (startDate) => {
+  const start = fromKey(startDate);
+
   return Array.from({ length: 7 }, (_, i) => {
-    const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() + offset + i);
+    const d = new Date(
+      start.getFullYear(),
+      start.getMonth(),
+      start.getDate() + i
+    );
+
     return {
       key: toKey(d),
       dow: d.toLocaleDateString("en-US", { weekday: "short" }),
@@ -59,7 +64,7 @@ export default function RescheduleAppointmentsScreen({ navigation, route }) {
   const { source, name, appointments = [] } = route.params || {};
   const fromChild = source === "child";
   const insets = useSafeAreaInsets();
-  const week = useMemo(buildWeek, []);
+  const today = useMemo(() => toKey(new Date()), []);
 
   const [items, setItems] = useState(appointments);
   const [activeId, setActiveId] = useState(appointments[0]?.id);
@@ -76,9 +81,10 @@ export default function RescheduleAppointmentsScreen({ navigation, route }) {
   const [tpLoading, setTpLoading] = useState(false);
 
   const [slotGap, setSlotGap] = useState(60);
-  const [allowPast, setAllowPast] = useState(false);
 
   const active = items.find((a) => a.id === activeId);
+  const activeMinDate = active?.date && active.date > today ? active.date : today;
+  const week = useMemo(() => buildWeek(activeMinDate), [activeMinDate]);
   const p = plan[activeId] || {};
   const therapistId = String(p.therapistId || active?.therapistId || "");
   const therapistName = p.therapistName || active?.therapistName;
@@ -97,10 +103,11 @@ export default function RescheduleAppointmentsScreen({ navigation, route }) {
     setSlotState({ slots: [], loading: true, message: "" });
     getChildCustomSlotOptions(active.childId, {
       therapistId,
+      ...(Array.isArray(active.childIds) && active.childIds.length ? { childIds: active.childIds } : {}),
       date,
       sessionMinutes: minutes,
       slotGap,
-      allowPast,
+      allowPast: false,
     })
       .then((res) => {
         if (alive) setSlotState({ slots: res?.data?.slots || [], loading: false, message: res?.data?.reason || "" });
@@ -117,7 +124,7 @@ export default function RescheduleAppointmentsScreen({ navigation, route }) {
     return () => {
       alive = false;
     };
-  }, [activeId, therapistId, date, minutes, slotGap, allowPast]);
+  }, [activeId, therapistId, date, minutes, slotGap]);
 
   // same speciality wale therapists
   useEffect(() => {
@@ -165,7 +172,16 @@ export default function RescheduleAppointmentsScreen({ navigation, route }) {
   const onPickDate = (event, selected) => {
     setShowPicker(false);
     if (event?.type === "dismissed" || !selected) return;
-    patch(activeId, { date: toKey(selected), custom: true, slot: null });
+    const pickedKey = toKey(selected);
+    if (pickedKey < today) {
+      Alert.alert("Not Allowed", "You cannot postpone a session to a past date.");
+      return;
+    }
+    if (pickedKey < activeMinDate) {
+      Alert.alert("Not Allowed", "A session cannot be rescheduled to an earlier date than its original slot.");
+      return;
+    }
+    patch(activeId, { date: pickedKey, custom: true, slot: null });
   };
 
   const ready = items.filter((a) => plan[a.id]?.slot && plan[a.id]?.date);
@@ -183,7 +199,8 @@ export default function RescheduleAppointmentsScreen({ navigation, route }) {
           startTime: plan[a.id].slot.startTime,
           endTime: plan[a.id].slot.endTime,
           slotGap,
-          allowPast,
+          scope: a.scope || "single",
+          allowPast: false,
         })),
       );
       const results = res?.data?.results || [];
@@ -196,6 +213,13 @@ export default function RescheduleAppointmentsScreen({ navigation, route }) {
         return Alert.alert("Done", `${ready.length} appointment(s) rescheduled.`, [
           { text: "OK", onPress: () => navigation.goBack() },
         ]);
+      }
+
+      if (failedIds.length === results.length) {
+        return Alert.alert(
+          "Failed",
+          `0 completed, ${failedIds.length} failed.\n${results[0]?.message || ""}`
+        );
       }
       // kuch fail: baqi screen par rehne dein
       const firstErr = results.find((r) => !r.success)?.message;
@@ -331,7 +355,7 @@ export default function RescheduleAppointmentsScreen({ navigation, route }) {
             </View>
 
             {/* Allow past / old date checkbox */}
-            <TouchableOpacity
+            {/* <TouchableOpacity
               style={styles.pastCheckRow}
               onPress={() => setAllowPast((prev) => !prev)}
               activeOpacity={0.8}
@@ -345,7 +369,7 @@ export default function RescheduleAppointmentsScreen({ navigation, route }) {
                   Check to pick previous dates from the calendar.
                 </Text>
               </View>
-            </TouchableOpacity>
+            </TouchableOpacity> */}
             {/* date: week days ya single date */}
             <Text style={styles.label}>New date</Text>
             {p.custom && date ? (
@@ -425,11 +449,10 @@ export default function RescheduleAppointmentsScreen({ navigation, route }) {
 
       {showPicker && (
         <DateTimePicker
-          key={`resched-${allowPast ? "past" : "future"}`}
-          value={fromKey(date || week[0].key)}
+          value={fromKey(date && date >= activeMinDate ? date : activeMinDate)}
           mode="date"
           display={Platform.OS === "ios" ? "inline" : "default"}
-          minimumDate={allowPast ? undefined : fromKey(week[0].key)}
+          minimumDate={fromKey(activeMinDate)}
           onValueChange={onPickDate}
           accentColor={colors.primary}
           themeVariant="light"

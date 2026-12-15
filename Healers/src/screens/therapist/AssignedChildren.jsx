@@ -48,8 +48,11 @@ export default function AssignedChildrenScreen({ navigation }) {
   const { width } = useWindowDimensions();
 
   const containerWidth = width - wp(65);
-  const gap = wp(43);
-  const chipWidth = (containerWidth - gap) / 2;
+  // const gap = wp(43);
+  // const chipWidth = (containerWidth - gap) / 2;
+    const horizontalPad = wp(32); // matches ScrollView horizontal padding
+  const chipGap = wp(10);
+  const chipWidth = (width - horizontalPad - chipGap) / 2;
   const [searchQuery, setSearchQuery] = useState("");
   const [children, setChildren] = useState([]);
   const [loadingChildren, setLoadingChildren] = useState(true);
@@ -67,12 +70,6 @@ export default function AssignedChildrenScreen({ navigation }) {
   useEffect(() => {
     fetchChildren();
   }, []);
-
-  useEffect(() => {
-    if (selectedChildId) {
-      fetchProgramsForSelectedChild(selectedChildId);
-    }
-  }, [selectedChildId]);
 
   const fetchChildren = async () => {
     try {
@@ -250,14 +247,19 @@ export default function AssignedChildrenScreen({ navigation }) {
                     style={[
                       styles.childChip,
                       { width: chipWidth },
-                      isSelected
-                        ? styles.chipSelected
-                        : styles.chipUnselected,
+                      isSelected ? styles.chipSelected : styles.chipUnselected,
                     ]}
                     activeOpacity={0.8}
                     onPress={() => setSelectedChildId(childId)}
                   >
-                    <Text style={styles.chipText}>
+                    <Text
+                      style={[
+                        styles.chipText,
+                        isSelected && styles.chipTextSelected,
+                      ]}
+                      numberOfLines={1}
+                      ellipsizeMode="tail"
+                    >
                       {child.fullName || child.name}
                     </Text>
                   </TouchableOpacity>
@@ -293,16 +295,24 @@ export default function AssignedChildrenScreen({ navigation }) {
               )}
           </View>
 
-          <Text style={styles.childName}>
+                    <Text style={styles.childName} numberOfLines={2} ellipsizeMode="tail">
             {activeChild?.fullName || activeChild?.name || "Selected Child"}
           </Text>
 
           <View style={styles.badgesRow}>
             <View style={styles.ageBadge}>
-              <Text style={styles.ageBadgeText}>Age {activeChild?.age || "-"}</Text>
+              <Text style={styles.ageBadgeText} numberOfLines={1}>
+                Age {activeChild?.age || "-"}
+              </Text>
             </View>
             <View style={styles.therapistBadge}>
-              <Text style={styles.therapistBadgeText}>Therapist : {user?.fullName || user?.name || "Dr Sarah"}</Text>
+              <Text
+                style={styles.therapistBadgeText}
+                numberOfLines={1}
+                ellipsizeMode="tail"
+              >
+                Therapist: {user?.fullName || user?.name || "Therapist"}
+              </Text>
             </View>
           </View>
 
@@ -367,7 +377,13 @@ export default function AssignedChildrenScreen({ navigation }) {
                   return (
                     <View key={uniqueKey} style={styles.goalItemCard}>
                       <View style={styles.goalTitleRow}>
-                        <Text style={styles.goalTitle}>{goal.title || "Goal Title"}</Text>
+                        <Text
+                          style={styles.goalTitle}
+                          numberOfLines={3}
+                          ellipsizeMode="tail"
+                        >
+                          {goal.title || "Goal Title"}
+                        </Text>
                         <View style={styles.progressBadge}>
                           <Text style={styles.progressBadgeText}>
                             {Math.round(displayedProgress)}%
@@ -375,8 +391,14 @@ export default function AssignedChildrenScreen({ navigation }) {
                         </View>
                       </View>
 
-                      <Text style={styles.goalSubtext}>
-                        {program.programName ? `Program: ${program.programName}` : "General Goal"}
+                      <Text
+                        style={styles.goalSubtext}
+                        numberOfLines={2}
+                        ellipsizeMode="tail"
+                      >
+                        {program.programName
+                          ? `Program: ${program.programName}`
+                          : "General Goal"}
                       </Text>
 
                       <View style={styles.progressBarBg}>
@@ -723,13 +745,6 @@ const styles = StyleSheet.create({
   },
 
   attendanceValue: {
-    fontSize: fontSize(14),
-    fontFamily: fonts.bold,
-    color: "#004E9F",
-    lineHeight: 20,
-  },
-
-  attendanceValue: {
     fontSize: fontSize(16),
     fontFamily: fonts.bold,
     color: "#004E9F",
@@ -930,6 +945,130 @@ const styles = StyleSheet.create({
   modalOptionTextSelected: {
     fontFamily: fonts.bold,
     color: "#0B598F",
+    lineHeight: 20,
+  },
+  chipsGrid: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: wp(2),
+    marginBottom: hp(18),
+  },
+  childChip: {
+    minHeight: hp(44),
+    paddingHorizontal: wp(8),
+    paddingVertical: hp(10),
+    borderRadius: wp(18),
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  chipSelected: {
+    backgroundColor: "#8BF6D9",
+    borderWidth: 1,
+    borderColor: "#34D399",
+  },
+  chipUnselected: {
+    backgroundColor: "#F1F4FA",
+    borderWidth: 1,
+    borderColor: "#D7E3FF",
+  },
+  chipText: {
+    fontSize: fontSize(13.5),
+    fontFamily: fonts.medium,
+    lineHeight: 19,
+    color: "#004E9F",
+    textAlign: "center",
+    width: "100%",
+  },
+  chipTextSelected: {
+    fontFamily: fonts.bold,
+    color: "#064E3B",
+  },
+  childName: {
+    fontSize: fontSize(16),
+    fontFamily: fonts.semiBold,
+    color: "#181C1E",
+    lineHeight: 22,
+    marginBottom: hp(8),
+    textAlign: "center",
+    paddingHorizontal: wp(8),
+  },
+  badgesRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    justifyContent: "center",
+    alignItems: "center",
+    gap: 8,
+    marginBottom: hp(18),
+    width: "100%",
+  },
+  therapistBadge: {
+    backgroundColor: "rgba(255,183,129,.2)",
+    paddingHorizontal: wp(12),
+    paddingVertical: hp(4),
+    borderRadius: wp(999),
+    maxWidth: "75%",
+    flexShrink: 1,
+  },
+  therapistBadgeText: {
+    fontSize: fontSize(12),
+    fontFamily: fonts.medium,
+    color: "#7A3E00",
+    lineHeight: 17,
+  },
+  goalItemCard: {
+    borderWidth: 1,
+    borderColor: "#EBEEF1",
+    borderRadius: wp(18),
+    padding: wp(14),
+    marginBottom: hp(12),
+    overflow: "hidden",
+  },
+  goalTitleRow: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "flex-start",
+    gap: wp(10),
+    marginBottom: hp(6),
+  },
+  goalTitle: {
+    flex: 1,
+    flexShrink: 1,
+    minWidth: 0,
+    fontSize: fontSize(14.5),
+    fontFamily: fonts.semiBold,
+    color: "#181C1E",
+    lineHeight: 21,
+  },
+  progressBadge: {
+    flexShrink: 0,
+    alignSelf: "flex-start",
+    minWidth: wp(46),
+    alignItems: "center",
+    justifyContent: "center",
+    paddingHorizontal: wp(8),
+    paddingVertical: hp(4),
+    borderRadius: wp(8),
+    backgroundColor: "#8BF6D9",
+  },
+  progressBadgeText: {
+    fontSize: fontSize(11),
+    fontFamily: fonts.bold,
+    color: "#00725E",
+    lineHeight: 15,
+  },
+  goalSubtext: {
+    fontSize: fontSize(12),
+    fontFamily: fonts.regular,
+    color: "#64748B",
+    lineHeight: 17,
+    marginBottom: hp(10),
+  },
+  modalOptionText: {
+    flex: 1,
+    marginRight: wp(8),
+    fontSize: fontSize(14),
+    fontFamily: fonts.regular,
+    color: "#334155",
     lineHeight: 20,
   },
 });

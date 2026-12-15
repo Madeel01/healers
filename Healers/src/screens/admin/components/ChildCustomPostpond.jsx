@@ -44,41 +44,60 @@ const prettyFull = (k) =>
 /**
  * appointment: one item from getChildSchedule -> { id, date, startTime, endTime, therapistId, therapistName }
  */
-export default function PostponeCustomModal({ visible, childId, appointment, onClose, onDone }) {
+export default function PostponeCustomModal({
+  visible,
+  childId,
+  childIds = [],
+  scope = "single",
+  childName = "",
+  appointment,
+  onClose,
+  onDone,
+}) {
   const insets = useSafeAreaInsets();
   const today = useMemo(() => toKey(new Date()), []);
   const minutes = appointment ? toMin(appointment.endTime) - toMin(appointment.startTime) : 0;
+  const effectiveChildIds = useMemo(() => {
+    if (scope === "all" && Array.isArray(appointment?.children) && appointment.children.length) {
+      return appointment.children.map((c) => String(c.childId));
+    }
+    if (Array.isArray(childIds) && childIds.length) return childIds.map(String);
+    return childId ? [String(childId)] : [];
+  }, [scope, appointment?.children, childIds, childId]);
+  const effectiveChildIdsKey = effectiveChildIds.join(",");
+  const primaryChildId = effectiveChildIds[0] || childId;
 
   const [date, setDate] = useState(null);
   const [slotGap, setSlotGap] = useState(60);
-  const [allowPast, setAllowPast] = useState(false);
   const [showPicker, setShowPicker] = useState(false);
   const [slot, setSlot] = useState(null);
   const [state, setState] = useState({ slots: [], loading: false, message: "" });
   const [busy, setBusy] = useState(false);
 
+  const minDateKey = appointment?.date && appointment.date > today ? appointment.date : today;
+
   useEffect(() => {
     if (visible) {
       setDate(null);
       setSlotGap(60);
-      setAllowPast(false);
       setSlot(null);
       setShowPicker(false);
       setState({ slots: [], loading: false, message: "" });
     }
   }, [visible, appointment?.id]);
 
-    useEffect(() => {
-    if (!visible || !date || !appointment) return undefined;
+  useEffect(() => {
+    if (!visible || !date || !appointment || !primaryChildId) return undefined;
     let alive = true;
     setSlot(null);
     setState({ slots: [], loading: true, message: "" });
-    getChildCustomSlotOptions(childId, {
+    getChildCustomSlotOptions(primaryChildId, {
       therapistId: appointment.therapistId,
+      childIds: effectiveChildIds,
       date,
       sessionMinutes: minutes,
       slotGap,
-      allowPast,
+      allowPast: false,
     })
       .then((res) => {
         if (alive) setState({ slots: res?.data?.slots || [], loading: false, message: res?.data?.reason || "" });
@@ -95,24 +114,34 @@ export default function PostponeCustomModal({ visible, childId, appointment, onC
     return () => {
       alive = false;
     };
-  }, [visible, date, childId, appointment, minutes, slotGap, allowPast]);
+  }, [visible, date, primaryChildId, effectiveChildIdsKey, appointment, minutes, slotGap]);
 
   const handleDate = (event, selected) => {
     setShowPicker(false);
     if (event?.type === "dismissed" || !selected) return;
-    setDate(toKey(selected));
+    const pickedKey = toKey(selected);
+    if (pickedKey < today) {
+      Alert.alert("Not Allowed", "You cannot postpone a session to a past date.");
+      return;
+    }
+    if (pickedKey < minDateKey) {
+      Alert.alert("Not Allowed", "A session cannot be rescheduled to an earlier date than its original slot.");
+      return;
+    }
+    setDate(pickedKey);
   };
 
   const submit = async () => {
-    if (!slot || !date || busy) return;
+    if (!slot || !date || busy || !primaryChildId) return;
     setBusy(true);
     try {
-      const res = await postponeChildCustomAppointment(childId, appointment.id, {
+      const res = await postponeChildCustomAppointment(primaryChildId, appointment.id, {
         date,
         startTime: slot.startTime,
         endTime: slot.endTime,
         slotGap,
-        allowPast,
+        scope,
+        allowPast: false,
       });
       if (!res?.success) return Alert.alert("Could not postpone", res?.message || "Please try again.");
       Alert.alert("Appointment postponed", `${prettyFull(date)}, ${label(slot)}`, [
@@ -133,7 +162,13 @@ export default function PostponeCustomModal({ visible, childId, appointment, onC
         <View style={styles.sheet}>
           <View style={styles.sheetHeader}>
             <View style={{ flex: 1 }}>
-              <Text style={styles.sheetTitle}>Postpone appointment</Text>
+              <Text style={styles.sheetTitle}>
+                {scope === "all" && (appointment.children || []).length > 1
+                  ? `Postpone all ${(appointment.children || []).length} children`
+                  : childName
+                    ? `Postpone (${childName})`
+                    : "Postpone appointment"}
+              </Text>
               <Text style={styles.hint}>
                 Current: {prettyFull(appointment.date)} · {label(appointment)}
                 {appointment.therapistName ? `\nWith ${appointment.therapistName}` : ""}
@@ -170,7 +205,7 @@ export default function PostponeCustomModal({ visible, childId, appointment, onC
             </View>
 
             {/* Allow past / old date checkbox */}
-            <TouchableOpacity
+            {/* <TouchableOpacity
               style={styles.pastCheckRow}
               onPress={() => {
                 setAllowPast((prev) => {
@@ -193,7 +228,7 @@ export default function PostponeCustomModal({ visible, childId, appointment, onC
                   Check to pick a previous date from the calendar.
                 </Text>
               </View>
-            </TouchableOpacity>
+            </TouchableOpacity> */}
             <Text style={styles.label}>New date</Text>
             <TouchableOpacity
               style={[styles.dateField, showPicker && styles.dateFieldOn]}
@@ -265,11 +300,10 @@ export default function PostponeCustomModal({ visible, childId, appointment, onC
             </View>
           )}
           <DateTimePicker
-            key={`postpone-${allowPast ? "past" : "future"}`}
-            value={fromKey(date || today)}
+            value={fromKey(date && date >= minDateKey ? date : minDateKey)}
             mode="date"
             display={Platform.OS === "ios" ? "spinner" : "default"}
-            minimumDate={allowPast ? undefined : fromKey(today)}
+            minimumDate={fromKey(minDateKey)}
             maximumDate={fromKey(shiftKey(today, 365))}
             onValueChange={handleDate}
             accentColor={colors.primary}

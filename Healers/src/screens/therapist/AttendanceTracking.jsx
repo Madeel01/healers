@@ -25,8 +25,12 @@ import Feather from '@expo/vector-icons/Feather';
 import { useFocusEffect } from '@react-navigation/native';
 import FontAwesome5 from '@expo/vector-icons/FontAwesome5';
 
+import DateTimePicker from '@react-native-community/datetimepicker';
 import {
   getAttendanceApi,
+  getTherapistSlotOptionsApi,
+  therapistCancelAppointmentsApi,
+  therapistPostponeAppointmentApi,
   updateAttendanceStatusApi,
   updateTherapistAttendanceApi,
 } from '../../api/therapist/api';
@@ -95,23 +99,28 @@ const getMonthWeeks = (month) => {
 };
 
 const getAppointmentDateTime = (item) => {
-  const [year, month, day] = item.date
-    .split("-")
-    .map(Number);
-
-  const [hours, minutes] = String(
-    item.startTime || "00:00",
-  )
+  const cleanDate = String(item?.date || "").slice(0, 10);
+  const [year, month, day] = cleanDate.split("-").map(Number);
+  const [hours, minutes] = String(item?.startTime || "00:00")
     .split(":")
     .map(Number);
 
-  return new Date(
-    year,
-    month - 1,
-    day,
-    hours || 0,
-    minutes || 0,
-  );
+  return new Date(year, (month || 1) - 1, day || 1, hours || 0, minutes || 0, 0, 0);
+};
+
+const getCurrentWeekRangeKeys = (refDate = new Date()) => {
+  const d = new Date(refDate);
+  d.setHours(0, 0, 0, 0);
+  const dow = d.getDay(); // 0=Sun, 1=Mon, ..., 6=Sat
+  const diffToMonday = dow === 0 ? -6 : 1 - dow;
+  const monday = new Date(d);
+  monday.setDate(d.getDate() + diffToMonday);
+  const sunday = new Date(monday);
+  sunday.setDate(monday.getDate() + 6);
+  return {
+    weekStartKey: dateKey(monday),
+    weekEndKey: dateKey(sunday),
+  };
 };
 
 const formatAttendanceDate = (dateString) => {
@@ -397,6 +406,15 @@ export default function AttendanceTrackingScreen({ route }) {
   ) => {
     if (updating) return;
 
+    const inactiveStatuses = ["cancel", "postponed", "postpond"];
+    if (
+      inactiveStatuses.includes(String(item.sessionType || "").toLowerCase())
+      || inactiveStatuses.includes(String(item.therapistAttendance || "").toLowerCase())
+    ) {
+      Alert.alert("Not Allowed", "Cancelled or postponed sessions cannot be marked.");
+      return;
+    }
+
     if (
       !item.attendanceId
       || !item.appointmentId
@@ -405,13 +423,19 @@ export default function AttendanceTrackingScreen({ route }) {
     }
 
     const appointmentDateTime = getAppointmentDateTime(item);
+    const itemDateKey = String(item.date || "").slice(0, 10);
+    const todayStr = dateKey(new Date());
+    const { weekStartKey, weekEndKey } = getCurrentWeekRangeKeys();
 
-    if (
-      appointmentDateTime > new Date()
-    ) {
+    if (itemDateKey > todayStr || appointmentDateTime > new Date()) {
+      Alert.alert("Not Allowed", "You cannot mark future attendance.");
+      return;
+    }
+
+    if (itemDateKey < weekStartKey || itemDateKey > weekEndKey) {
       Alert.alert(
         "Not Allowed",
-        "You cannot mark future attendance.",
+        "Attendance can only be updated for the current week (Monday to Sunday).",
       );
       return;
     }
@@ -443,22 +467,23 @@ export default function AttendanceTrackingScreen({ route }) {
         );
       }
 
+      const syncedTherapistStatus = result?.therapistAttendance || null;
       setRecords((previous) =>
         previous.map((record) => {
-          if (
-            record.attendanceId
-              === item.attendanceId
-            && record.appointmentId
-              === item.appointmentId
-            && record.childId
-              === item.childId
-          ) {
+          const sameAp =
+            record.attendanceId === item.attendanceId &&
+            record.appointmentId === item.appointmentId;
+          if (!sameAp) return record;
+          if (record.childId === item.childId) {
             return {
               ...record,
               attendanceStatus: nextStatus,
+              ...(syncedTherapistStatus ? { therapistAttendance: syncedTherapistStatus } : {}),
             };
           }
-
+          if (syncedTherapistStatus) {
+            return { ...record, therapistAttendance: syncedTherapistStatus };
+          }
           return record;
         })
       );
@@ -498,14 +523,18 @@ export default function AttendanceTrackingScreen({ route }) {
       return;
     }
 
-    if (getAppointmentDateTime(item) > new Date()) {
+    const itemDateKey = String(item.date || "").slice(0, 10);
+    const todayStr = dateKey(new Date());
+    const { weekStartKey, weekEndKey } = getCurrentWeekRangeKeys();
+
+    if (itemDateKey > todayStr || getAppointmentDateTime(item) > new Date()) {
       Alert.alert("Not Allowed", "You cannot mark future attendance.");
       return;
     }
-    if (String(item.date).slice(0, 10) !== dateKey(new Date())) {
+    if (itemDateKey < weekStartKey || itemDateKey > weekEndKey) {
       Alert.alert(
         "Not Allowed",
-        "Attendance can only be marked for today's sessions.",
+        "Attendance can only be updated for the current week (Monday to Sunday).",
       );
       return;
     }
@@ -547,6 +576,186 @@ export default function AttendanceTrackingScreen({ route }) {
       );
     } finally {
       setUpdating(null);
+    }
+  };
+  const SLOT_GAPS = [15, 30, 45, 60];
+  const [selectMode, setSelectMode] = useState(false);
+  const [selectedMap, setSelectedMap] = useState({}); // appointmentId -> item
+  const [bulkBusy, setBulkBusy] = useState(false);
+
+  // Postpone + Create Alternate modal state
+  const [postponeTarget, setPostponeTarget] = useState(null);
+  const [newDate, setNewDate] = useState(null); // "YYYY-MM-DD"
+  const [showDatePicker, setShowDatePicker] = useState(false);
+  const [slotGap, setSlotGap] = useState(60);
+  const [slotState, setSlotState] = useState({ slots: [], loading: false, message: "" });
+  const [pickedSlot, setPickedSlot] = useState(null);
+
+  const selectedItems = Object.values(selectedMap);
+  const exitSelectMode = () => {
+    setSelectMode(false);
+    setSelectedMap({});
+  };
+
+  const canManageSession = (item) => {
+    const st = String(item?.therapistAttendance || "pending").toLowerCase();
+    if (["cancel", "postponed", "postpond"].includes(st)) return false;
+    return String(item?.date || "").slice(0, 10) >= dateKey(new Date());
+  };
+
+  const selectionKeyOf = (item) =>
+    `${String(item?.appointmentId || "")}:${item?.childId ? String(item.childId) : "all"}`;
+
+  const toggleSelectItem = (item) => {
+    if (!canManageSession(item)) return;
+    const id = selectionKeyOf(item);
+    setSelectedMap((prev) => {
+      const next = { ...prev };
+      if (next[id]) delete next[id];
+      else next[id] = item;
+      if (Object.keys(next).length === 0) setSelectMode(false);
+      return next;
+    });
+  };
+
+  const enterSelectMode = (item) => {
+    if (!canManageSession(item)) {
+      Alert.alert("Not Editable", "Past, cancelled, or postponed sessions cannot be rescheduled or cancelled.");
+      return;
+    }
+    setSelectMode(true);
+    setSelectedMap({ [selectionKeyOf(item)]: item });
+  };
+
+  // Load free slots when Postpone modal date or gap changes
+  useEffect(() => {
+    if (!postponeTarget || !newDate) {
+      setSlotState({ slots: [], loading: false, message: "" });
+      return undefined;
+    }
+    let alive = true;
+    setPickedSlot(null);
+    setSlotState({ slots: [], loading: true, message: "" });
+    const [sh, sm] = String(postponeTarget.startTime || "00:00").split(":").map(Number);
+    const [eh, em] = String(postponeTarget.endTime || "01:00").split(":").map(Number);
+    const sessionMinutes = (eh * 60 + em) - (sh * 60 + sm);
+    const targetScope = attendanceType === "therapist" ? "all" : "single";
+
+    getTherapistSlotOptionsApi({
+      appointmentId: postponeTarget.appointmentId,
+      childId: postponeTarget.childId,
+      ...(Array.isArray(postponeTarget.childIds) && postponeTarget.childIds.length
+        ? { childIds: postponeTarget.childIds }
+        : {}),
+      scope: targetScope,
+      date: newDate,
+      sessionMinutes,
+      slotGap,
+    })
+      .then((res) => {
+        if (alive) {
+          setSlotState({
+            slots: res?.data?.slots || [],
+            loading: false,
+            message: res?.data?.reason || "",
+          });
+        }
+      })
+      .catch((e) => {
+        if (alive) {
+          setSlotState({
+            slots: [],
+            loading: false,
+            message: e?.response?.data?.message || "Could not load available slots.",
+          });
+        }
+      });
+
+    return () => {
+      alive = false;
+    };
+  }, [postponeTarget, newDate, slotGap, attendanceType]);
+
+  const handleBulkCancel = () => {
+    if (!selectedItems.length || bulkBusy) return;
+    const isWholeSessionMode = attendanceType === "therapist";
+    const hasMulti = selectedItems.some((it) => Number(it.childrenCount || 1) > 1);
+    Alert.alert(
+      "Cancel Session(s)",
+      isWholeSessionMode && hasMulti
+        ? `Cancel ${selectedItems.length} selected session(s)? This will cancel the session for ALL children in shared sessions.`
+        : `Cancel ${selectedItems.length} selected session(s)?`,
+      [
+        { text: "No", style: "cancel" },
+        {
+          text: "Yes, Cancel",
+          style: "destructive",
+          onPress: async () => {
+            try {
+              setBulkBusy(true);
+              const res = await therapistCancelAppointmentsApi(
+                selectedItems.map((it) => ({
+                  appointmentId: it.appointmentId,
+                  childId: isWholeSessionMode ? null : it.childId || null,
+                  scope: isWholeSessionMode ? "all" : "single",
+                }))
+              );
+              if (!res?.success) {
+                return Alert.alert("Could not cancel", res?.message || "Please try again.");
+              }
+              exitSelectMode();
+              await fetchData();
+              Alert.alert("Done", res?.message || "Session(s) cancelled.");
+            } catch (e) {
+              Alert.alert("Error", e?.response?.data?.message || "Failed to cancel.");
+            } finally {
+              setBulkBusy(false);
+            }
+          },
+        },
+      ],
+    );
+  };
+
+  const openPostponeModal = () => {
+    if (selectedItems.length !== 1) {
+      Alert.alert("Select One Session", "Please select 1 session to postpone and create an alternate slot.");
+      return;
+    }
+    setPostponeTarget(selectedItems[0]);
+    setNewDate(String(selectedItems[0].date).slice(0, 10));
+    setSlotGap(60);
+    setPickedSlot(null);
+  };
+
+  const handleConfirmPostpone = async () => {
+    if (!postponeTarget || !newDate || !pickedSlot || bulkBusy) return;
+    const targetScope = attendanceType === "therapist" ? "all" : "single";
+    try {
+      setBulkBusy(true);
+      const res = await therapistPostponeAppointmentApi({
+        appointmentId: postponeTarget.appointmentId,
+        childId: targetScope === "all" ? null : postponeTarget.childId,
+        scope: targetScope,
+        date: newDate,
+        startTime: pickedSlot.startTime,
+        endTime: pickedSlot.endTime,
+        slotGap,
+      });
+      if (!res?.success) {
+        return Alert.alert("Could not reschedule", res?.message || "Please try again.");
+      }
+      setPostponeTarget(null);
+      exitSelectMode();
+      await fetchData();
+      Alert.alert(
+        "Rescheduled",
+        `Alternate session created for ${newDate} (${time12(pickedSlot.startTime)} - ${time12(pickedSlot.endTime)}).`,
+      );
+    } catch (e) {
+      Alert.alert("Error", e?.response?.data?.message || "Failed to reschedule.");
+    } finally {
+      setBulkBusy(false);
     }
   };
   return (
@@ -762,7 +971,11 @@ export default function AttendanceTrackingScreen({ route }) {
             </TouchableOpacity>
           )}
         </View>
-
+        {!selectMode && shown.length > 0 && (
+          <Text style={styles.longPressHint}>
+            Tip: Long-press any upcoming or today&apos;s session to Cancel or Postpone &amp; Reschedule.
+          </Text>
+        )}
         {loading
           ? (
             <ActivityIndicator
@@ -786,15 +999,19 @@ export default function AttendanceTrackingScreen({ route }) {
             </View>
           )
           : (
+            
             shown.map((item) => {
               const therapistStatus = (
                 item.therapistAttendance || "pending"
               ).toLowerCase();
-              const isToday = String(item.date).slice(0, 10) === dateKey(new Date());
+              const itemDateStr = String(item.date || "").slice(0, 10);
+              const { weekStartKey, weekEndKey } = getCurrentWeekRangeKeys();
+              const isInCurrentWeek =
+                itemDateStr >= weekStartKey && itemDateStr <= weekEndKey;
               const therapistLocked = THERAPIST_LOCKED_STATUSES.includes(therapistStatus);
               const therapistPresent = therapistStatus === "present";
               const therapistAbsent = therapistStatus === "absent";
-              const therapistCanEdit = isToday && !therapistLocked;
+              const therapistCanEdit = isInCurrentWeek && !therapistLocked;
 
               const therapistStatusLabel = {
                 present: "Present",
@@ -818,6 +1035,21 @@ export default function AttendanceTrackingScreen({ route }) {
 
               const present = item.attendanceStatus === "Present";
               const absent = item.attendanceStatus === "Absent";
+              const storedSessionType = String(item.sessionType || "").toLowerCase();
+              const sessionType = ["cancel", "postponed", "postpond"].includes(storedSessionType)
+                ? storedSessionType
+                : ["cancel", "postponed", "postpond"].includes(therapistStatus)
+                  ? therapistStatus
+                  : storedSessionType || "regular";
+              const inactiveSession = ["cancel", "postponed", "postpond"].includes(sessionType);
+              const sessionLabel = {
+                cancel: "Cancelled",
+                postponed: "Postponed",
+                postpond: "Postponed",
+                alternate: "Alternate",
+              }[sessionType];
+              const batchLabel = item.batchName
+                || (item.sessionCategory === "batch" ? "Batch Session" : null);
 
               const future = getAppointmentDateTime(item) > new Date();
 
@@ -826,12 +1058,34 @@ export default function AttendanceTrackingScreen({ route }) {
                 : item.profileImage?.url;
 
               const rowId = `${item.attendanceId}:${item.appointmentId}:${item.childId || "therapist"}`;
+              
+              const isSelected = Boolean(selectedMap[selectionKeyOf(item)]);
+              const manageable = canManageSession(item);
 
               return (
-                <View
+                <TouchableOpacity
                   key={rowId}
-                  style={styles.childCard}
+                  activeOpacity={0.9}
+                  onLongPress={() => enterSelectMode(item)}
+                  onPress={() => {
+                    if (selectMode) toggleSelectItem(item);
+                  }}
+                  style={[
+                    styles.childCard,
+                    isSelected && styles.childCardSelected,
+                  ]}
                 >
+                  {selectMode && (
+                    <View
+                      style={[
+                        styles.selectCircle,
+                        isSelected && styles.selectCircleOn,
+                        !manageable && { opacity: 0.3 },
+                      ]}
+                    >
+                      {isSelected && <Feather name="check" size={13} color="#FFFFFF" />}
+                    </View>
+                  )}
                   {profileUri
                     ? (
                       <Image
@@ -861,8 +1115,12 @@ export default function AttendanceTrackingScreen({ route }) {
                       numberOfLines={2}
                     >
                       {attendanceType === "therapist"
-                        ? `Appointment: ${item.childName}`
-                        : item.childName}
+                        ? Array.isArray(item.childNames) && item.childNames.length > 1
+                          ? `Shared (${item.childNames.length}): ${item.childNames.join(", ")}`
+                          : `Appointment: ${item.childName}`
+                        : item.isMultiChild
+                          ? `${item.childName} (Shared · ${item.childrenCount})`
+                          : item.childName}
                     </Text>
 
                     <View style={styles.childDateRow}>
@@ -888,47 +1146,56 @@ export default function AttendanceTrackingScreen({ route }) {
                         {time12(item.startTime)} - {time12(item.endTime)}
                       </Text>
                     </View>
+                    {sessionLabel && sessionLabel==='Alternate' && (
+                      <Text style={styles.sessionTypeLabel}>
+                        {sessionLabel}{batchLabel ? ` · ${batchLabel}` : ""}
+                      </Text>
+                    )}
                   </View>
 
                   {attendanceType === "child"
                     ? (
                       <>
-                        <View style={styles.controls}>
-                          <TouchableOpacity
-                            disabled={future || !!updating}
-                            onPress={() => update(item, "Present")}
-                            style={[
-                              styles.control,
-                              present && styles.presentControl,
-                            ]}
-                          >
-                            <Feather
-                              name="check"
-                              size={fontSize(15)}
-                              color={present ? "#FFFFFF" : "#B4C2D2"}
-                            />
-                          </TouchableOpacity>
+                        {!inactiveSession && isInCurrentWeek && (
+                          <View style={styles.controls}>
+                            <TouchableOpacity
+                              disabled={future || !isInCurrentWeek || !!updating}
+                              onPress={() => update(item, "Present")}
+                              style={[
+                                styles.control,
+                                present && styles.presentControl,
+                              ]}
+                            >
+                              <Feather
+                                name="check"
+                                size={fontSize(15)}
+                                color={present ? "#FFFFFF" : "#B4C2D2"}
+                              />
+                            </TouchableOpacity>
 
-                          <TouchableOpacity
-                            disabled={future || !!updating}
-                            onPress={() => update(item, "Absent")}
-                            style={[
-                              styles.control,
-                              absent && styles.absentControl,
-                            ]}
-                          >
-                            <Feather
-                              name="x"
-                              size={fontSize(15)}
-                              color={absent ? "#FFFFFF" : "#B4C2D2"}
-                            />
-                          </TouchableOpacity>
-                        </View>
+                            <TouchableOpacity
+                              disabled={future || !isInCurrentWeek || !!updating}
+                              onPress={() => update(item, "Absent")}
+                              style={[
+                                styles.control,
+                                absent && styles.absentControl,
+                              ]}
+                            >
+                              <Feather
+                                name="x"
+                                size={fontSize(15)}
+                                color={absent ? "#FFFFFF" : "#B4C2D2"}
+                              />
+                            </TouchableOpacity>
+                          </View>
+                        )}
 
                         <View
                           style={[
                             styles.pill,
-                            present
+                            inactiveSession
+                              ? styles.pillAbsent
+                              : present
                               ? styles.pillPresent
                               : absent
                               ? styles.pillAbsent
@@ -939,7 +1206,9 @@ export default function AttendanceTrackingScreen({ route }) {
                             style={[
                               styles.pillText,
                               {
-                                color: present
+                                color: inactiveSession
+                                  ? "#E23838"
+                                  : present
                                   ? "#009D73"
                                   : absent
                                   ? "#E23838"
@@ -947,7 +1216,11 @@ export default function AttendanceTrackingScreen({ route }) {
                               },
                             ]}
                           >
-                            {future ? "Not Yet" : item.attendanceStatus}
+                            {inactiveSession
+                              ? sessionLabel
+                              : future
+                                ? "Not Yet"
+                                : item.attendanceStatus}
                           </Text>
                         </View>
                       </>
@@ -1004,7 +1277,7 @@ export default function AttendanceTrackingScreen({ route }) {
                       color={BLUE}
                     />
                   )}
-                </View>
+                </TouchableOpacity>
               );
             })
           )}
@@ -1246,6 +1519,183 @@ export default function AttendanceTrackingScreen({ route }) {
           </View>
         </View>
       </Modal>
+            {/* Floating Selection Action Bar */}
+      {selectMode && (
+        <View style={styles.selectActionBar}>
+          <TouchableOpacity style={styles.selectCloseBtn} onPress={exitSelectMode}>
+            <Feather name="x" size={18} color="#475569" />
+          </TouchableOpacity>
+
+          <Text style={styles.selectCountText}>{selectedItems.length} selected</Text>
+
+          <TouchableOpacity
+            style={[
+              styles.rescheduleBarBtn,
+              selectedItems.length !== 1 && { opacity: 0.45 },
+            ]}
+            disabled={bulkBusy}
+            onPress={openPostponeModal}
+          >
+            <Feather name="clock" size={14} color="#FFFFFF" />
+            <Text style={styles.barBtnText}>Postpone</Text>
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            style={styles.cancelBarBtn}
+            disabled={bulkBusy}
+            onPress={handleBulkCancel}
+          >
+            {bulkBusy ? (
+              <ActivityIndicator size="small" color="#FFFFFF" />
+            ) : (
+              <>
+                <Feather name="slash" size={14} color="#FFFFFF" />
+                <Text style={styles.barBtnText}>Cancel</Text>
+              </>
+            )}
+          </TouchableOpacity>
+        </View>
+      )}
+
+      {/* Postpone + Create Alternate Modal */}
+      <Modal
+        visible={!!postponeTarget}
+        transparent
+        animationType="slide"
+        onRequestClose={() => !bulkBusy && setPostponeTarget(null)}
+      >
+        <View style={styles.postponeOverlay}>
+          <View style={styles.postponeSheet}>
+            <View style={styles.postponeHeader}>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.postponeTitle}>Postpone &amp; Reschedule</Text>
+                <Text style={styles.postponeSub}>
+                  {postponeTarget?.childName} · {formatAttendanceDate(postponeTarget?.date)} ({time12(postponeTarget?.startTime)} - {time12(postponeTarget?.endTime)})
+                </Text>
+              </View>
+              <TouchableOpacity onPress={() => setPostponeTarget(null)}>
+                <Feather name="x" size={20} color="#64748B" />
+              </TouchableOpacity>
+            </View>
+
+            <ScrollView showsVerticalScrollIndicator={false}>
+              <Text style={styles.postponeLabel}>Slot Gap</Text>
+              <View style={{ flexDirection: "row", gap: 8, marginBottom: 12 }}>
+                {SLOT_GAPS.map((g) => (
+                  <TouchableOpacity
+                    key={g}
+                    style={[styles.gapChip, slotGap === g && styles.gapChipOn]}
+                    onPress={() => setSlotGap(g)}
+                  >
+                    <Text style={[styles.gapChipText, slotGap === g && { color: "#FFFFFF" }]}>
+                      {g} min
+                    </Text>
+                  </TouchableOpacity>
+                ))}
+              </View>
+
+              <Text style={styles.postponeLabel}>New Date</Text>
+              <TouchableOpacity
+                style={styles.datePickField}
+                onPress={() => setShowDatePicker(true)}
+              >
+                <Feather name="calendar" size={16} color={BLUE} />
+                <Text style={styles.datePickText}>
+                  {newDate ? formatAttendanceDate(newDate) : "Select new date"}
+                </Text>
+              </TouchableOpacity>
+
+              <Text style={styles.postponeLabel}>Select New Time Slot</Text>
+              {slotState.loading ? (
+                <ActivityIndicator color={BLUE} style={{ marginVertical: 16 }} />
+              ) : slotState.slots.length === 0 ? (
+                <Text style={{ color: "#94A3B8", fontSize: 12, marginBottom: 14 }}>
+                  {slotState.message || "No available slots on this date."}
+                </Text>
+              ) : (
+                <View style={styles.slotGrid}>
+                  {slotState.slots.map((s) => {
+                    const active = pickedSlot?.startTime === s.startTime;
+                    return (
+                      <TouchableOpacity
+                        key={s.startTime}
+                        disabled={!!s.booked}
+                        style={[
+                          styles.slotPill,
+                          active && styles.slotPillOn,
+                          s.booked && styles.slotPillBooked,
+                        ]}
+                        onPress={() => setPickedSlot(s)}
+                      >
+                        <Text
+                          style={[
+                            styles.slotPillText,
+                            active && { color: "#FFFFFF" },
+                            s.booked && { color: "#CBD5E1", textDecorationLine: "line-through" },
+                          ]}
+                        >
+                          {time12(s.startTime)} - {time12(s.endTime)}
+                        </Text>
+                      </TouchableOpacity>
+                    );
+                  })}
+                </View>
+              )}
+            </ScrollView>
+
+            <TouchableOpacity
+              style={[styles.confirmReschedBtn, (!pickedSlot || bulkBusy) && { opacity: 0.5 }]}
+              disabled={!pickedSlot || bulkBusy}
+              onPress={handleConfirmPostpone}
+            >
+              {bulkBusy ? (
+                <ActivityIndicator color="#FFFFFF" />
+              ) : (
+                <Text style={styles.confirmReschedText}>
+                  Confirm Postpone &amp; Create Alternate
+                </Text>
+              )}
+            </TouchableOpacity>
+          </View>
+        </View>
+
+        {showDatePicker && (() => {
+          const todayStart = new Date();
+          todayStart.setHours(0, 0, 0, 0);
+          const origDate = postponeTarget?.date
+            ? new Date(`${String(postponeTarget.date).slice(0, 10)}T00:00:00`)
+            : todayStart;
+          const minDate = origDate > todayStart ? origDate : todayStart;
+          const currentVal = newDate ? new Date(`${newDate}T00:00:00`) : minDate;
+          return (
+            <DateTimePicker
+              value={currentVal < minDate ? minDate : currentVal}
+              mode="date"
+              display={Platform.OS === "ios" ? "spinner" : "default"}
+              minimumDate={minDate}
+              onValueChange={(e, d) => {
+                if (Platform.OS === "android") setShowDatePicker(false);
+                if (!d) return;
+
+                const picked = new Date(d);
+                picked.setHours(0, 0, 0, 0);
+
+                if (picked < todayStart) {
+                  Alert.alert("Not Allowed", "You cannot postpone a session to a past date.");
+                  return;
+                }
+                if (picked < minDate) {
+                  Alert.alert("Not Allowed", "A session cannot be rescheduled to an earlier date than its original slot.");
+                  return;
+                }
+
+                setNewDate(dateKey(picked));
+              }}
+              onDismiss={() => setShowDatePicker(false)}
+            />
+          );
+        })()}
+      </Modal>
     </View>
   );
 }
@@ -1401,7 +1851,7 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "center",
   },
-  childCard: {
+   childCard: {
     backgroundColor: "#FFFFFF",
     borderRadius: wp(17),
     padding: wp(12),
@@ -1411,6 +1861,8 @@ const styles = StyleSheet.create({
     marginBottom: 10,
     elevation: 1,
     minHeight: 70,
+    borderWidth: 1.5,           
+    borderColor: "transparent",  
   },
   avatar: {
     height: wp(44),
@@ -1431,11 +1883,6 @@ const styles = StyleSheet.create({
     fontFamily: fonts.bold,
     color: DARK,
     lineHeight: 16,
-  },
-  childTime: {
-    fontSize: fontSize(10),
-    color: MUTED,
-    marginTop: 5,
   },
   controls: {
     flexDirection: "row",
@@ -1593,4 +2040,139 @@ const styles = StyleSheet.create({
     fontFamily: fonts.regular,
     color: "#8A9DBA",
   },
+  sessionTypeLabel: {
+    fontSize: fontSize(10),
+    fontFamily: fonts.semiBold,
+    color: "#B45309",
+    marginTop: 4,
+  },
+    longPressHint: {
+    fontSize: fontSize(11),
+    fontFamily: fonts.regular,
+    color: "#64748B",
+    marginBottom: hp(8),
+  },
+  childCardSelected: {
+    borderColor: "#075BB8",     
+    backgroundColor: "#EFF6FF",
+  },
+  selectCircle: {
+    width: 22,
+    height: 22,
+    borderRadius: 11,
+    borderWidth: 2,
+    borderColor: "#94A3B8",
+    marginRight: 8,
+    alignItems: "center",
+    justifyContent: "center",
+    backgroundColor: "#FFFFFF",
+  },
+  selectCircleOn: {
+    borderColor: "#075BB8",
+    backgroundColor: "#075BB8",
+  },
+  selectActionBar: {
+    position: "absolute",
+    left: wp(14),
+    right: wp(14),
+    bottom: hp(16),
+    backgroundColor: "#FFFFFF",
+    borderRadius: 16,
+    padding: 12,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    elevation: 8,
+    shadowColor: "#000",
+    shadowOpacity: 0.15,
+    shadowRadius: 10,
+    borderWidth: 1,
+    borderColor: "#E2E8F0",
+  },
+  selectCloseBtn: {
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    backgroundColor: "#F1F5F9",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  selectCountText: { flex: 1, fontSize: fontSize(13), fontFamily: fonts.bold, color: "#0F172A" },
+  rescheduleBarBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    backgroundColor: "#075BB8",
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    borderRadius: 10,
+  },
+  cancelBarBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    backgroundColor: "#DC2626",
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    borderRadius: 10,
+  },
+  barBtnText: { fontSize: fontSize(12), fontFamily: fonts.semiBold, color: "#FFFFFF" },
+  postponeOverlay: {
+    flex: 1,
+    backgroundColor: "rgba(15, 23, 42, 0.45)",
+    justifyContent: "flex-end",
+  },
+  postponeSheet: {
+    backgroundColor: "#FFFFFF",
+    borderTopLeftRadius: 22,
+    borderTopRightRadius: 22,
+    padding: 18,
+    maxHeight: "82%",
+  },
+  postponeHeader: { flexDirection: "row", alignItems: "flex-start", gap: 10, marginBottom: 12 },
+  postponeTitle: { fontSize: fontSize(17), fontFamily: fonts.bold, color: "#0F172A" },
+  postponeSub: { fontSize: fontSize(12), fontFamily: fonts.regular, color: "#64748B", marginTop: 2 },
+  postponeLabel: { fontSize: fontSize(13), fontFamily: fonts.semiBold, color: "#0F172A", marginBottom: 6, marginTop: 8 },
+  gapChip: {
+    flex: 1,
+    paddingVertical: 8,
+    borderRadius: 9,
+    borderWidth: 1,
+    borderColor: "#CBD5E1",
+    alignItems: "center",
+  },
+  gapChipOn: { backgroundColor: "#075BB8", borderColor: "#075BB8" },
+  gapChipText: { fontSize: fontSize(12), fontFamily: fonts.semiBold, color: "#334155" },
+  datePickField: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    borderWidth: 1,
+    borderColor: "#CBD5E1",
+    borderRadius: 10,
+    paddingHorizontal: 12,
+    height: 44,
+    marginBottom: 8,
+  },
+  datePickText: { fontSize: fontSize(13), fontFamily: fonts.semiBold, color: "#0F172A" },
+  slotGrid: { flexDirection: "row", flexWrap: "wrap", gap: 8, marginBottom: 14 },
+  slotPill: {
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    borderRadius: 9,
+    borderWidth: 1,
+    borderColor: "#CBD5E1",
+    backgroundColor: "#F8FAFC",
+  },
+  slotPillOn: { backgroundColor: "#075BB8", borderColor: "#075BB8" },
+  slotPillBooked: { backgroundColor: "#F1F5F9", borderColor: "#E2E8F0" },
+  slotPillText: { fontSize: fontSize(11.5), fontFamily: fonts.semiBold, color: "#334155" },
+  confirmReschedBtn: {
+    backgroundColor: "#075BB8",
+    borderRadius: 12,
+    paddingVertical: 13,
+    alignItems: "center",
+    marginTop: 10,
+  },
+  confirmReschedText: { fontSize: fontSize(14), fontFamily: fonts.bold, color: "#FFFFFF" },
 });

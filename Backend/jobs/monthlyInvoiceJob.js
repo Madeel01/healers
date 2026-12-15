@@ -86,12 +86,22 @@ const getChildrenWithActiveMonthlySessions = async (year, month, onlyChildId = n
     { $unwind: "$appointments" },
     {
       $match: {
-        "appointments.feeType": "per-month",
         "appointments.sessionType": { $nin: ["cancel", "postponed"] },
         "appointments.therapist_attendance": { $nin: ["cancel", "postponed"] },
       },
     },
     { $unwind: "$appointments.children" },
+    {
+      $match: {
+        $or: [
+          { "appointments.children.feeType": "per-month" },
+          {
+            "appointments.children.feeType": { $in: [null, undefined] },
+            "appointments.feeType": "per-month",
+          },
+        ],
+      },
+    },
   ];
 
   if (onlyChildId) {
@@ -112,44 +122,77 @@ const getChildrenWithActiveMonthlySessions = async (year, month, onlyChildId = n
   return rows.map((r) => r._id);
 };
 
-// Link packageId onto this month's active per-month sessions where packageId is null
+// Link packageId onto this month's active per-month sessions where packageId is null (per-child safe)
 const linkPackageToMonthlySessions = async ({ childId, year, month, packageId }) => {
   if (!childId || !packageId) return 0;
 
   const childObjId = new mongoose.Types.ObjectId(childId);
   const pkgObjId = new mongoose.Types.ObjectId(packageId);
 
-  const result = await Scheduling.updateMany(
-    {
-      year,
-      month,
-      appointments: {
-        $elemMatch: {
-          feeType: "per-month",
-          "children.childId": childObjId,
-          sessionType: { $nin: ["cancel", "postponed"] },
-          therapist_attendance: { $nin: ["cancel", "postponed"] },
-          packageId: null,
+  const [childRes, legacyRes] = await Promise.all([
+    Scheduling.updateMany(
+      {
+        year,
+        month,
+        appointments: {
+          $elemMatch: {
+            "children.childId": childObjId,
+            sessionType: { $nin: ["cancel", "postponed"] },
+            therapist_attendance: { $nin: ["cancel", "postponed"] },
+          },
         },
       },
-    },
-    {
-      $set: { "appointments.$[ap].packageId": pkgObjId },
-    },
-    {
-      arrayFilters: [
-        {
-          "ap.feeType": "per-month",
-          "ap.children.childId": childObjId,
-          "ap.sessionType": { $nin: ["cancel", "postponed"] },
-          "ap.therapist_attendance": { $nin: ["cancel", "postponed"] },
-          "ap.packageId": null,
+      {
+        $set: { "appointments.$[ap].children.$[ch].packageId": pkgObjId },
+      },
+      {
+        arrayFilters: [
+          {
+            "ap.sessionType": { $nin: ["cancel", "postponed"] },
+            "ap.therapist_attendance": { $nin: ["cancel", "postponed"] },
+          },
+          {
+            "ch.childId": childObjId,
+            $or: [{ "ch.feeType": "per-month" }, { "ch.feeType": null }],
+            "ch.packageId": null,
+          },
+        ],
+      }
+    ),
+    Scheduling.updateMany(
+      {
+        year,
+        month,
+        appointments: {
+          $elemMatch: {
+            feeType: "per-month",
+            "children.childId": childObjId,
+            "children.1": { $exists: false },
+            sessionType: { $nin: ["cancel", "postponed"] },
+            therapist_attendance: { $nin: ["cancel", "postponed"] },
+            packageId: null,
+          },
         },
-      ],
-    }
-  );
+      },
+      {
+        $set: { "appointments.$[ap].packageId": pkgObjId },
+      },
+      {
+        arrayFilters: [
+          {
+            "ap.feeType": "per-month",
+            "ap.children.childId": childObjId,
+            "ap.children.1": { $exists: false },
+            "ap.sessionType": { $nin: ["cancel", "postponed"] },
+            "ap.therapist_attendance": { $nin: ["cancel", "postponed"] },
+            "ap.packageId": null,
+          },
+        ],
+      }
+    ),
+  ]);
 
-  return result.modifiedCount || 0;
+  return Math.max(childRes.modifiedCount || 0, legacyRes.modifiedCount || 0);
 };
 
 // Mark past-due Pending / Partially Paid invoices as Overdue

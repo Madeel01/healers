@@ -129,7 +129,7 @@ const computeFreeSlots = async ({
   const dayStart = utcMidnight(date);
   const [year, month] = date.split("-").map(Number);
 
-  const [rules, rows] = await Promise.all([
+  const [rules, rows, assignments] = await Promise.all([
     TherapistAvailability.find({ therapistId, isActive: true }).lean(),
     Scheduling.aggregate([
       {
@@ -168,6 +168,7 @@ const computeFreeSlots = async ({
         $project: {
           _id: 0,
           mine: { $eq: ["$therapistId", therapistObjId] },
+          type: "$appointments.type",
           sessionType: "$appointments.sessionType",
           startTime: "$appointments.startTime",
           endTime: "$appointments.endTime",
@@ -175,15 +176,30 @@ const computeFreeSlots = async ({
         },
       },
     ]),
+    TherapistAssignment.find({ therapistId }).select("specialty").lean(),
   ]);
 
-  const busy = [];
+  const serviceIds = assignments
+    .map((a) => String(a.specialty || ""))
+    .filter((id) => mongoose.isValidObjectId(id));
+  const allowMulti = serviceIds.length
+    ? Boolean(
+        await Service.exists({
+          _id: { $in: serviceIds },
+          isActive: true,
+          allowMultipleChildren: true,
+        })
+      )
+    : false;
+
+  const therapistBusy = [];
+  const childBusy = [];
   for (const ap of rows) {
     if (INACTIVE_TYPES.includes(ap.sessionType)) continue;
+    const item = { a: toMin(ap.startTime), b: toMin(ap.endTime), type: ap.type };
     const hasChild = (ap.childIds || []).some((c) => children.includes(String(c)));
-    if (ap.mine || hasChild) {
-      busy.push({ a: toMin(ap.startTime), b: toMin(ap.endTime) });
-    }
+    if (ap.mine) therapistBusy.push(item);
+    if (hasChild) childBusy.push(item);
   }
 
   let nowMin = -1;
@@ -211,7 +227,13 @@ const computeFreeSlots = async ({
         if (a <= nowMin) continue;
         if (!insideClinic(a, b, st)) continue;
 
-        const isBusy = busy.some((x) => x.a < b && a < x.b);
+        const childClashes = childBusy.some((x) => x.a < b && a < x.b);
+        const therapistClashes = therapistBusy.some((x) => {
+          if (!(x.a < b && a < x.b)) return false;
+          if (allowMulti && x.type !== "batch" && x.a === a && x.b === b) return false;
+          return true;
+        });
+        const isBusy = childClashes || therapistClashes;
         if (isBusy && !includeBooked) continue;
 
         seen.add(a);

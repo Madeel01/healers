@@ -18,6 +18,7 @@ import Feather from "@expo/vector-icons/Feather";
 import { useFocusEffect } from "@react-navigation/native";
 
 import {
+  bulkCancelAppointments,
   cancelChildCustomAppointment,
   deleteChildCustomAppointment,
   getChildBatchOptions,
@@ -168,6 +169,13 @@ function SessionRow({ s, onPress, onLongPress, specMeta, selectMode, selected })
           </Text>
         </View>
         <View style={{ alignItems: "flex-end", gap: wp(4) }}>
+          {isCustom && s.isMultiChild && (
+            <View style={[styles.chip, { backgroundColor: "#E0F2FE" }]}>
+              <Text style={[styles.chipText, { color: "#0369A1" }]}>
+                Shared ({s.childrenCount})
+              </Text>
+            </View>
+          )}
           {att && (
             <View style={[styles.chip, { backgroundColor: att.bg }]}>
               <Text style={[styles.chipText, { color: att.color }]}>
@@ -1135,7 +1143,7 @@ export default function ChildScheduleScreen({ navigation, route }) {
 const styles = StyleSheet.create({
   main: { flex: 1, backgroundColor: "#F8FAFC" },
   centerFill: { flex: 1, alignItems: "center", justifyContent: "center" },
-  content: { padding: wp(16), paddingBottom: hp },
+  content: { padding: wp(16), paddingBottom: hp(24) },
 
   summary: {
     backgroundColor: "#FFFFFF",

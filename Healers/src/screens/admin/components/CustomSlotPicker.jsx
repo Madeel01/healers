@@ -83,17 +83,29 @@ const SlotGrid = ({ slots, isOn, onPick }) => (
     {slots.map((s) => {
       const on = isOn(s);
       const warn = !s.booked && s.conflicts > 0;
+      const sharedCount = !s.booked ? Number(s.existingChildrenCount || 0) : 0;
       return (
         <TouchableOpacity
           key={s.startTime}
           disabled={!!s.booked}
-          style={[styles.slot, on && styles.slotOn, warn && styles.slotWarn, s.booked && styles.slotBooked]}
+          style={[
+            styles.slot,
+            on && styles.slotOn,
+            warn && styles.slotWarn,
+            sharedCount > 0 && !on && styles.slotShared,
+            s.booked && styles.slotBooked,
+          ]}
           onPress={() => onPick(s)}
           activeOpacity={0.8}
         >
           <Text style={[styles.slotText, on && styles.slotTextOn, s.booked && styles.slotTextBooked]}>
             {label(s)}
           </Text>
+          {sharedCount > 0 && (
+            <Text style={[styles.slotSharedSub, on && styles.slotTextOn]}>
+              {sharedCount} enrolled
+            </Text>
+          )}
         </TouchableOpacity>
       );
     })}
@@ -110,18 +122,20 @@ const LoadingRow = ({ text }) => (
 const SectionCard = ({ children, style }) => <View style={[styles.card, style]}>{children}</View>;
 
 // loads the slots of one date (already-booked ones come back flagged booked)
-function useDateSlots(childId, therapistId, minutes, slotGap, allowPast, date) {
+function useDateSlots(childId, childIdsKey, therapistId, minutes, slotGap, allowPast, date) {
   const [state, setState] = useState({ slots: [], loading: false, message: "" });
 
   useEffect(() => {
-    if (!date) {
+    if (!date || !childId) {
       setState({ slots: [], loading: false, message: "" });
       return undefined;
     }
+    const childIds = childIdsKey ? childIdsKey.split(",").filter(Boolean) : [String(childId)];
     let alive = true;
     setState({ slots: [], loading: true, message: "" });
     getChildCustomSlotOptions(childId, {
       therapistId,
+      childIds,
       date,
       sessionMinutes: minutes,
       slotGap,
@@ -142,7 +156,7 @@ function useDateSlots(childId, therapistId, minutes, slotGap, allowPast, date) {
     return () => {
       alive = false;
     };
-  }, [childId, therapistId, minutes, slotGap, allowPast, date]);
+  }, [childId, childIdsKey, therapistId, minutes, slotGap, allowPast, date]);
 
   return state;
 }
@@ -150,12 +164,19 @@ function useDateSlots(childId, therapistId, minutes, slotGap, allowPast, date) {
 /* ---------------- main picker ---------------- */
 export default function CustomSlotPicker({
   childId,
+  childIds = [],
   therapistId,
   minutes,
   slotGap = minutes,
   allowPast = false,
   onChange,
 }) {
+  const effectiveChildIds = useMemo(() => {
+    const arr = Array.isArray(childIds) && childIds.length ? childIds : childId ? [childId] : [];
+    return [...new Set(arr.map(String))];
+  }, [childId, childIds]);
+  const childIdsKey = effectiveChildIds.join(",");
+  const primaryChildId = effectiveChildIds[0] || childId;
   const insets = useSafeAreaInsets();
   const today = useMemo(() => toKey(new Date()), []);
   const [mode, setMode] = useState("weekly");
@@ -183,12 +204,13 @@ export default function CustomSlotPicker({
   const needsWeek = mode !== "single";
 
     useEffect(() => {
-    if (!needsWeek || !startDate || !endDate) return undefined;
+    if (!needsWeek || !startDate || !endDate || !primaryChildId) return undefined;
     let alive = true;
     setWeekLoading(true);
     setWeekMsg("");
-    getChildCustomWeekOptions(childId, {
+    getChildCustomWeekOptions(primaryChildId, {
       therapistId,
+      childIds: effectiveChildIds,
       sessionMinutes: minutes,
       slotGap,
       allowPast,
@@ -214,10 +236,10 @@ export default function CustomSlotPicker({
     return () => {
       alive = false;
     };
-  }, [needsWeek, childId, therapistId, minutes, slotGap, allowPast, startDate, endDate]);
+  }, [needsWeek, primaryChildId, childIdsKey, therapistId, minutes, slotGap, allowPast, startDate, endDate]);
 
-  const dateState = useDateSlots(childId, therapistId, minutes, slotGap, allowPast, mode === "single" ? date : null);
-  const editState = useDateSlots(childId, therapistId, minutes, slotGap, allowPast, mode === "flexible" ? editDate : null);
+  const dateState = useDateSlots(primaryChildId, childIdsKey, therapistId, minutes, slotGap, allowPast, mode === "single" ? date : null);
+  const editState = useDateSlots(primaryChildId, childIdsKey, therapistId, minutes, slotGap, allowPast, mode === "flexible" ? editDate : null);
 
   const pickStart = useCallback((k) => {
     setStartDate(k);
@@ -849,6 +871,8 @@ const styles = StyleSheet.create({
   },
   slotOn: { backgroundColor: "#0B4A6F", borderColor: "#0B4A6F" },
   slotWarn: { borderColor: "#F59E0B" },
+  slotShared: { backgroundColor: "#F0F9FF", borderColor: "#7DD3FC" },
+  slotSharedSub: { fontSize: fontSize(10), fontFamily: fonts.medium, color: "#0369A1", marginTop: 2 },
   slotBooked: { backgroundColor: "#F1F5F9", borderColor: "#E2E8F0" },
   slotText: { fontSize: fontSize(12), fontFamily: fonts.semiBold, color: "#334155" },
   slotTextOn: { color: "#FFFFFF" },

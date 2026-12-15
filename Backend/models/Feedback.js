@@ -80,4 +80,6 @@ const feedbackSchema = new mongoose.Schema(
   { timestamps: true },
 );
 
+feedbackSchema.index({ appointmentId: 1, childId: 1 });
+
 module.exports = mongoose.model("Feedback", feedbackSchema);
