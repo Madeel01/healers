@@ -41,6 +41,7 @@ const Invoice = require("../models/invoice");
 const { handlePerSessionAttendanceInvoice, hasPaidSessionInvoice } = require("../utils/sessionInvoiceService");
 const { cleanGroupIds, validateGroupIds, replaceManagerGroups } = require("../utils/managerGroups");
 const { recordClinicGoalSuggestions } = require("../utils/goalSuggestionsService");
+const { buildAdminScheduledSessionEmail } = require("../utils/emailTemplates");
 
 
 const PAST_DAYS = 365;
@@ -1134,6 +1135,79 @@ const syncUpcomingPerMonthSessionsPackage = async (
   }
 
   return updatedSessionsCount;
+};
+
+// Sends branded schedule emails ONLY to the Therapist and Child(ren) — never to Admins
+const sendAdminScheduleEmails = async ({ therapistId, childIds = [], sessions = [] }) => {
+  try {
+    if (!therapistId || !Array.isArray(sessions) || sessions.length === 0) return;
+
+    const uniqueChildIds = [...new Set((childIds || []).map((id) => String(id)).filter(Boolean))];
+    if (!uniqueChildIds.length) return;
+
+    const [therapistUser, childUsers, settings] = await Promise.all([
+      User.findById(therapistId).select("_id fullName email").lean(),
+      User.find({ _id: { $in: uniqueChildIds }, role: "Child" })
+        .select("_id fullName email")
+        .lean(),
+      SystemSetting.findOne().select("clinicName address phone email").lean(),
+    ]);
+
+    const clinicInfo = {
+      clinicName: settings?.clinicName || "Healers Institution",
+      address:
+        settings?.address ||
+        "House 138 Street 7, Sector-A, Shah Mansoor, Swabi, KPK Pakistan",
+      phone: settings?.phone || "+92 345 5400414",
+      email: settings?.email || "thehealerskpk@gmail.com",
+    };
+
+    const sortedSessions = [...sessions].sort((a, b) => {
+      const cmp = String(a.date || "").localeCompare(String(b.date || ""));
+      return cmp !== 0 ? cmp : String(a.startTime || "").localeCompare(String(b.startTime || ""));
+    });
+
+    const therapistName = therapistUser?.fullName || "Your Therapist";
+    const childNamesDisplay =
+      childUsers.map((c) => c.fullName).filter(Boolean).join(", ") || "Assigned Child";
+
+    // 1) Email to Therapist ONLY
+    if (therapistUser?.email) {
+      const tMail = buildAdminScheduledSessionEmail({
+        recipientRole: "therapist",
+        recipientName: therapistName,
+        otherPartyLabel: childUsers.length > 1 ? "Children" : "Child",
+        otherPartyName: childNamesDisplay,
+        sessions: sortedSessions,
+        clinic: clinicInfo,
+      });
+      sendEmail({
+        to: therapistUser.email,
+        subject: tMail.subject,
+        html: tMail.html,
+      }).catch((err) => console.error("Admin schedule email to therapist failed:", err?.message));
+    }
+
+    // 2) Email to each Child/Parent ONLY (no email to Admin)
+    for (const childUser of childUsers) {
+      if (!childUser?.email) continue;
+      const cMail = buildAdminScheduledSessionEmail({
+        recipientRole: "child",
+        recipientName: childUser.fullName,
+        otherPartyLabel: "Specialist",
+        otherPartyName: therapistName,
+        sessions: sortedSessions,
+        clinic: clinicInfo,
+      });
+      sendEmail({
+        to: childUser.email,
+        subject: cMail.subject,
+        html: cMail.html,
+      }).catch((err) => console.error(`Admin schedule email to child (${childUser.email}) failed:`, err?.message));
+    }
+  } catch (err) {
+    console.error("sendAdminScheduleEmails error:", err?.message);
+  }
 };
 const generateScheduleInvoiceNumber = async (session) => {
   const year = new Date().getFullYear();
@@ -8424,6 +8498,13 @@ exports.createChildCustomAppointment = async (req, res) => {
       sendPush: true,
     });
 
+    // Email ONLY Therapist & Child (never Admin) with branded template + Healers logo
+    sendAdminScheduleEmails({
+      therapistId,
+      childIds: [childId],
+      sessions: [{ date, startTime, endTime }],
+    });
+
     return res.status(201).json({
       success: true,
       message: "Appointment created.",
@@ -10342,6 +10423,13 @@ exports.saveChildCustomSchedule = async (req, res) => {
       createdBy: req.user?.id,
       sendPush: true,
     }).catch((err) => console.error("saveChildCustomSchedule push error:", err.message));
+
+    // Email ONLY Therapist & Child(ren) (never Admin) with branded template + Healers logo
+    sendAdminScheduleEmails({
+      therapistId,
+      childIds: targetChildIds,
+      sessions: created,
+    });
 
     return res.status(201).json({
       success: true,

@@ -7,7 +7,11 @@ const Scheduling = require("../models/Scheduling");
 const LeaveRequest = require("../models/LeaveRequest");
 const SystemSetting = require("../models/SystemSetting");
 const bcrypt = require("bcryptjs");
+const crypto = require("crypto");
 const { calcAge } = require("../utils/childDocuments");
+const sendEmail = require("../utils/sendEmail");
+const { sendNotifications } = require("../utils/notificationService");
+const { buildWebsiteBookingEmail } = require("../utils/emailTemplates");
 
 
 const escapeRegex = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -695,6 +699,993 @@ exports.createUser = async (req, res) => {
       success: false,
       message: "Failed to create child.",
       error: error.message,
+    });
+  }
+};
+
+/* ============================================================================
+   PUBLIC PORTAL CONSULTATION CAPTCHA, SLOTS & BOOKING CONTROLLERS
+   Future-proof: accepts single date/session OR arrays of dates/sessions
+   ============================================================================ */
+
+const CAPTCHA_TTL_MS = 10 * 60 * 1000; // 10 minutes
+const CAPTCHA_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+const usedCaptchaNonces = new Map(); // nonce -> expMs
+
+const getCaptchaSecret = () =>
+  process.env.CAPTCHA_SECRET || process.env.JWT_SECRET || "healers-portal-captcha-v1";
+
+const pruneUsedCaptchas = () => {
+  const now = Date.now();
+  for (const [nonce, exp] of usedCaptchaNonces.entries()) {
+    if (exp <= now) usedCaptchaNonces.delete(nonce);
+  }
+};
+
+const signCaptchaPayload = (payloadB64) =>
+  crypto
+    .createHmac("sha256", getCaptchaSecret())
+    .update(payloadB64)
+    .digest("base64url");
+
+const hashCaptchaAnswer = (answer, nonce) =>
+  crypto
+    .createHmac("sha256", getCaptchaSecret())
+    .update(`${nonce}:${String(answer || "").trim().toUpperCase()}`)
+    .digest("hex");
+
+const buildCaptchaSvgDataUri = (code) => {
+  const width = 180;
+  const height = 54;
+  const palette = ["#005086", "#006B58", "#1E3A8A", "#0F766E", "#0369A1"];
+  const noiseLines = Array.from({ length: 5 }, (_, idx) => {
+    const x1 = crypto.randomInt(0, 40);
+    const y1 = crypto.randomInt(6, height - 6);
+    const x2 = crypto.randomInt(width - 40, width);
+    const y2 = crypto.randomInt(6, height - 6);
+    const col = idx % 2 === 0 ? "#93C5FD" : "#99F6E4";
+    return `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="${col}" stroke-width="1.5" opacity="0.7" />`;
+  }).join("");
+
+  const noiseDots = Array.from({ length: 18 }, () => {
+    const cx = crypto.randomInt(6, width - 6);
+    const cy = crypto.randomInt(6, height - 6);
+    return `<circle cx="${cx}" cy="${cy}" r="1.4" fill="#64748B" opacity="0.35" />`;
+  }).join("");
+
+  const letters = code
+    .split("")
+    .map((ch, i) => {
+      const x = 22 + i * 31 + crypto.randomInt(-3, 4);
+      const y = 36 + crypto.randomInt(-4, 5);
+      const rot = crypto.randomInt(-16, 17);
+      const col = palette[crypto.randomInt(0, palette.length)];
+      return `<text x="${x}" y="${y}" fill="${col}" font-family="Verdana, Arial, sans-serif" font-size="26" font-weight="700" transform="rotate(${rot} ${x} ${y})">${ch}</text>`;
+    })
+    .join("");
+
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">
+    <rect width="100%" height="100%" rx="10" fill="#F0F7FC"/>
+    ${noiseLines}
+    ${noiseDots}
+    ${letters}
+  </svg>`;
+
+  return `data:image/svg+xml;base64,${Buffer.from(svg).toString("base64")}`;
+};
+
+const verifyCaptchaChallenge = (captchaToken, captchaAnswer) => {
+  pruneUsedCaptchas();
+
+  const token = String(captchaToken || "").trim();
+  const answer = String(captchaAnswer || "").trim().toUpperCase();
+
+  if (!token || !answer) {
+    return { ok: false, message: "Please enter the security verification (CAPTCHA) code." };
+  }
+
+  const parts = token.split(".");
+  if (parts.length !== 2) {
+    return { ok: false, message: "Invalid security verification token. Please refresh CAPTCHA." };
+  }
+
+  const [payloadB64, sig] = parts;
+  const expectedSig = signCaptchaPayload(payloadB64);
+  const sigBuf = Buffer.from(sig);
+  const expBuf = Buffer.from(expectedSig);
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+    return { ok: false, message: "Invalid security verification token. Please refresh CAPTCHA." };
+  }
+
+  let payload;
+  try {
+    payload = JSON.parse(Buffer.from(payloadB64, "base64url").toString("utf8"));
+  } catch {
+    return { ok: false, message: "Invalid security verification token. Please refresh CAPTCHA." };
+  }
+
+  if (!payload?.nonce || !payload?.exp || !payload?.hash) {
+    return { ok: false, message: "Invalid security verification token. Please refresh CAPTCHA." };
+  }
+  if (Date.now() > Number(payload.exp)) {
+    return { ok: false, message: "Security code expired. Please refresh and enter the new code." };
+  }
+  if (usedCaptchaNonces.has(payload.nonce)) {
+    return { ok: false, message: "Security code already used. Please refresh and enter the new code." };
+  }
+
+  const actualHash = hashCaptchaAnswer(answer, payload.nonce);
+  const aBuf = Buffer.from(actualHash, "hex");
+  const bBuf = Buffer.from(String(payload.hash), "hex");
+  if (aBuf.length !== bBuf.length || !crypto.timingSafeEqual(aBuf, bBuf)) {
+    return { ok: false, message: "Incorrect security verification code. Please try again." };
+  }
+
+  return { ok: true, nonce: payload.nonce, exp: Number(payload.exp) };
+};
+
+exports.getConsultationCaptcha = async (req, res) => {
+  try {
+    pruneUsedCaptchas();
+    let code = "";
+    for (let i = 0; i < 5; i += 1) {
+      code += CAPTCHA_CHARS[crypto.randomInt(0, CAPTCHA_CHARS.length)];
+    }
+
+    const nonce = crypto.randomBytes(12).toString("hex");
+    const exp = Date.now() + CAPTCHA_TTL_MS;
+    const hash = hashCaptchaAnswer(code, nonce);
+    const payloadB64 = Buffer.from(JSON.stringify({ nonce, exp, hash })).toString("base64url");
+    const sig = signCaptchaPayload(payloadB64);
+    const captchaToken = `${payloadB64}.${sig}`;
+
+    return res.status(200).json({
+      success: true,
+      data: {
+        captchaToken,
+        image: buildCaptchaSvgDataUri(code),
+        expiresInSeconds: Math.floor(CAPTCHA_TTL_MS / 1000),
+      },
+    });
+  } catch (error) {
+    console.error("getConsultationCaptcha error:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Failed to generate security verification code.",
+    });
+  }
+};
+
+const formatTo12HourLabel = (hhmm = "") => {
+  const [hStr, mStr] = String(hhmm).split(":");
+  const h = Number(hStr);
+  const m = Number(mStr);
+  if (Number.isNaN(h) || Number.isNaN(m)) return hhmm;
+  const suffix = h >= 12 ? "PM" : "AM";
+  const h12 = h % 12 === 0 ? 12 : h % 12;
+  return `${pad(h12)}:${pad(m)} ${suffix}`;
+};
+
+const formatDateReadable = (dateKeyStr = "") => {
+  if (!isValidDate(dateKeyStr)) return dateKeyStr;
+  return new Date(`${dateKeyStr}T00:00:00Z`).toLocaleDateString("en-GB", {
+    weekday: "short",
+    day: "2-digit",
+    month: "short",
+    year: "numeric",
+    timeZone: "UTC",
+  });
+};
+
+const generateTempPassword = () => {
+  const chars = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789";
+  const bytes = crypto.randomBytes(8);
+  let out = "Hl";
+  for (let i = 0; i < bytes.length; i += 1) {
+    out += chars[bytes[i] % chars.length];
+  }
+  return out;
+};
+
+const resolveConsultationTherapist = async ({
+  therapistId = null,
+  specialty = "General Consultation",
+} = {}) => {
+  // 1) Explicit therapistId override (for future multi-therapist selection)
+  if (therapistId && mongoose.isValidObjectId(therapistId)) {
+    const user = await User.findOne({
+      _id: therapistId,
+      role: "Therapist",
+      isActive: true,
+    })
+      .select("_id fullName email")
+      .lean();
+    if (user) {
+      const assignment = await TherapistAssignment.findOne({ therapistId: user._id })
+        .select("_id therapistId specialty sessionFees")
+        .lean();
+      return { therapist: user, assignment, specialtyLabel: specialty || "General Consultation" };
+    }
+  }
+
+  // 2) Always prioritize Dr. Ishrat Khan (created with "General Therapy" / "General Consultation" specialty)
+  const ishrat = await User.findOne({
+    role: "Therapist",
+    isActive: true,
+    fullName: { $regex: /ishrat\s+khan/i },
+  })
+    .select("_id fullName email")
+    .lean();
+
+  const targetSpecialty = String(specialty || "General Consultation").trim();
+  const generalService = await Service.findOne({
+    label: { $regex: /^general\s*(therapy|consultation)$/i },
+    isActive: true,
+  })
+    .select("_id label")
+    .lean();
+
+  if (ishrat) {
+    let assignment = null;
+    if (generalService) {
+      assignment = await TherapistAssignment.findOne({
+        therapistId: ishrat._id,
+        specialty: String(generalService._id),
+      })
+        .select("_id therapistId specialty sessionFees")
+        .lean();
+    }
+    if (!assignment) {
+      assignment = await TherapistAssignment.findOne({ therapistId: ishrat._id })
+        .select("_id therapistId specialty sessionFees")
+        .lean();
+    }
+    return {
+      therapist: ishrat,
+      assignment,
+      specialtyLabel: "General Consultation",
+    };
+  }
+
+  // 3) Fallback: any active therapist assigned to "General Therapy" or requested specialty
+  const fallbackService =
+    generalService ||
+    (await Service.findOne({
+      label: { $regex: `^${escapeRegex(targetSpecialty)}$`, $options: "i" },
+      isActive: true,
+    })
+      .select("_id label")
+      .lean());
+
+  if (fallbackService) {
+    const assignments = await TherapistAssignment.find({
+      specialty: String(fallbackService._id),
+    })
+      .select("_id therapistId specialty sessionFees")
+      .lean();
+    const tids = assignments.map((a) => a.therapistId);
+    if (tids.length) {
+      const therapist = await User.findOne({
+        _id: { $in: tids },
+        role: "Therapist",
+        isActive: true,
+      })
+        .select("_id fullName email")
+        .lean();
+      if (therapist) {
+        const assignment = assignments.find(
+          (a) => String(a.therapistId) === String(therapist._id)
+        );
+        return {
+          therapist,
+          assignment,
+          specialtyLabel: fallbackService.label,
+        };
+      }
+    }
+  }
+
+  return null;
+};
+
+const resolveSessionFeeForDuration = async (assignment, minutes) => {
+  const key = String(minutes);
+  const therapistFee = assignment?.sessionFees?.[key];
+  if (therapistFee !== null && therapistFee !== undefined && Number(therapistFee) > 0) {
+    return {
+      fee: Number(therapistFee),
+      currency: "PKR",
+      feeSource: "therapist",
+    };
+  }
+
+  const settings = await SystemSetting.findOne().select("sessionFees").lean();
+  const clinicFee = settings?.sessionFees?.[key];
+  if (clinicFee !== null && clinicFee !== undefined && Number(clinicFee) >= 0) {
+    return {
+      fee: Number(clinicFee),
+      currency: "PKR",
+      feeSource: "clinic",
+    };
+  }
+
+  return { fee: 0, currency: "PKR", feeSource: "clinic" };
+};
+
+exports.getConsultationSlots = async (req, res) => {
+  try {
+    const {
+      date,
+      dates,
+      sessionMinutes = 60,
+      gapMinutes = 15,
+      specialty = "General Therapy",
+      therapistId = null,
+      email = "",
+    } = req.body || {};
+
+    const minutes = Number(sessionMinutes);
+    if (!SESSION_TIMES.includes(minutes)) {
+      return res.status(400).json({
+        success: false,
+        message: "Session duration must be 30, 45, 60, 90, or 120 minutes.",
+      });
+    }
+
+    const step = [15, 30, 45, 60].includes(Number(gapMinutes))
+      ? Number(gapMinutes)
+      : 15;
+
+    // Support both single `date` and future `dates[]` array
+    const rawDates = Array.isArray(dates) && dates.length > 0
+      ? dates
+      : date
+        ? [date]
+        : [];
+
+    if (!rawDates.length) {
+      return res.status(400).json({
+        success: false,
+        message: "Please select a consultation date.",
+      });
+    }
+    if (rawDates.length > 31) {
+      return res.status(400).json({
+        success: false,
+        message: "You can query up to 31 dates at a time.",
+      });
+    }
+
+    const uniqueDates = [...new Set(rawDates.map((d) => String(d).trim()))].sort();
+    for (const d of uniqueDates) {
+      if (!isValidDate(d)) {
+        return res.status(400).json({
+          success: false,
+          message: `Invalid date format: ${d}. Expected YYYY-MM-DD.`,
+        });
+      }
+    }
+
+    const resolved = await resolveConsultationTherapist({ therapistId, specialty });
+    if (!resolved?.therapist) {
+      return res.status(404).json({
+        success: false,
+        message: "Consultation therapist (Dr. Ishrat Khan / General Therapy) is not configured yet.",
+      });
+    }
+
+    const { therapist, assignment, specialtyLabel } = resolved;
+
+    // If an email is supplied and belongs to an existing child, exclude that child's busy times too
+    let existingChildIds = [];
+    const cleanEmail = String(email || "").trim().toLowerCase();
+    if (cleanEmail && /^\S+@\S+\.\S+$/.test(cleanEmail)) {
+      const existingChild = await User.findOne({ email: cleanEmail, role: "Child" })
+        .select("_id")
+        .lean();
+      if (existingChild?._id) {
+        existingChildIds = [existingChild._id];
+      }
+    }
+
+    const feeInfo = await resolveSessionFeeForDuration(assignment, minutes);
+
+    const dayResults = await Promise.all(
+      uniqueDates.map(async (d) => {
+        const computed = await computeFreeSlots({
+          therapistId: therapist._id,
+          childIds: existingChildIds,
+          date: d,
+          minutes,
+          step,
+          includeBooked: false,
+        });
+        return { date: d, computed };
+      })
+    );
+
+    // For single-date queries, surface hard validation errors (e.g., past date) directly
+    if (uniqueDates.length === 1 && dayResults[0].computed.error) {
+      return res.status(400).json({
+        success: false,
+        message: dayResults[0].computed.error,
+      });
+    }
+
+    const days = dayResults.map(({ date: d, computed }) => ({
+      date: d,
+      weekday: weekdayOf(d),
+      error: computed.error || "",
+      onLeave: Boolean(computed.onLeave),
+      reason: computed.reason || "",
+      slots: (computed.slots || []).map((s) => ({
+        startTime: s.startTime,
+        endTime: s.endTime,
+        label: `${formatTo12HourLabel(s.startTime)} - ${formatTo12HourLabel(s.endTime)}`,
+        fee: feeInfo.fee,
+      })),
+    }));
+
+    return res.status(200).json({
+      success: true,
+      data: {
+        therapist: {
+          therapistId: therapist._id,
+          name: therapist.fullName,
+          specialty: specialtyLabel,
+        },
+        sessionMinutes: minutes,
+        gapMinutes: step,
+        fee: feeInfo.fee,
+        currency: feeInfo.currency,
+        feeSource: feeInfo.feeSource,
+        days,
+      },
+    });
+  } catch (error) {
+    console.error("getConsultationSlots error:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Unable to load available time slots right now. Please try again.",
+    });
+  }
+};
+
+exports.bookPublicConsultation = async (req, res) => {
+  try {
+    const {
+      fullName,
+      phone,
+      email,
+      primaryTherapy = "General Therapy",
+      notes = "",
+      therapistId = null,
+      date,
+      startTime,
+      endTime,
+      sessionMinutes,
+      sessions,
+      captchaToken,
+      captchaAnswer,
+    } = req.body || {};
+
+    const captchaCheck = verifyCaptchaChallenge(captchaToken, captchaAnswer);
+    if (!captchaCheck.ok) {
+      return res.status(400).json({
+        success: false,
+        code: "INVALID_CAPTCHA",
+        message: captchaCheck.message,
+      });
+    }
+
+    const cleanName = String(fullName || "").trim();
+    const cleanEmail = String(email || "").trim().toLowerCase();
+    const rawPhone = String(phone || "").trim();
+
+    if (!cleanName || cleanName.length < 2) {
+      return res.status(400).json({
+        success: false,
+        message: "Please enter your full name.",
+      });
+    }
+    if (!rawPhone) {
+      return res.status(400).json({
+        success: false,
+        message: "Please enter a valid phone / WhatsApp number.",
+      });
+    }
+    const compactPhone = rawPhone.replace(/[\s-]/g, "");
+    if (!/^(\+?\d{10,15})$/.test(compactPhone)) {
+      return res.status(400).json({
+        success: false,
+        message: "Please enter a valid phone number (e.g. 03001234567 or +923001234567).",
+      });
+    }
+    const normalizedPhone = compactPhone.startsWith("+92")
+      ? `0${compactPhone.slice(3)}`
+      : compactPhone;
+
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      return res.status(400).json({
+        success: false,
+        message: "Please enter a valid email address.",
+      });
+    }
+
+    // Normalize single-slot OR multi-slot (`sessions[]`) payload seamlessly
+    const rawSessions = Array.isArray(sessions) && sessions.length > 0
+      ? sessions
+      : date && startTime
+        ? [{ date, startTime, endTime, sessionMinutes }]
+        : [];
+
+    if (!rawSessions.length) {
+      return res.status(400).json({
+        success: false,
+        message: "Please select a consultation date and time slot.",
+      });
+    }
+    if (rawSessions.length > 30) {
+      return res.status(400).json({
+        success: false,
+        message: "You can book up to 30 sessions per request.",
+      });
+    }
+
+    // Validate each requested session entry & check internal overlaps
+    const normalizedSessions = [];
+    for (let i = 0; i < rawSessions.length; i += 1) {
+      const s = rawSessions[i] || {};
+      const sDate = String(s.date || "").trim();
+      const sStart = String(s.startTime || "").trim();
+      let sMinutes = Number(s.sessionMinutes || sessionMinutes || 60);
+      let sEnd = String(s.endTime || "").trim();
+
+      if (!isValidDate(sDate)) {
+        return res.status(400).json({
+          success: false,
+          message: `Invalid consultation date: ${sDate || "missing"}.`,
+        });
+      }
+      if (!TIME_REGEX.test(sStart)) {
+        return res.status(400).json({
+          success: false,
+          message: `Invalid start time: ${sStart || "missing"}.`,
+        });
+      }
+
+      if (!sEnd && SESSION_TIMES.includes(sMinutes)) {
+        sEnd = minutesToTime(toMin(sStart) + sMinutes);
+      }
+      if (!TIME_REGEX.test(sEnd)) {
+        return res.status(400).json({
+          success: false,
+          message: `Invalid end time for ${sDate}.`,
+        });
+      }
+
+      const diff = toMin(sEnd) - toMin(sStart);
+      if (diff <= 0) {
+        return res.status(400).json({
+          success: false,
+          message: "Session end time must be after start time.",
+        });
+      }
+      if (!SESSION_TIMES.includes(diff)) {
+        return res.status(400).json({
+          success: false,
+          message: "Session duration must be 30, 45, 60, 90, or 120 minutes.",
+        });
+      }
+      sMinutes = diff;
+
+      // Check overlap against other slots in the same booking request
+      const startM = toMin(sStart);
+      const endM = toMin(sEnd);
+      const selfConflict = normalizedSessions.some(
+        (prev) =>
+          prev.date === sDate &&
+          toMin(prev.startTime) < endM &&
+          startM < toMin(prev.endTime)
+      );
+      if (selfConflict) {
+        return res.status(409).json({
+          success: false,
+          message: `Duplicate or overlapping time slot selected on ${sDate} (${formatTo12HourLabel(sStart)} - ${formatTo12HourLabel(sEnd)}).`,
+        });
+      }
+
+      normalizedSessions.push({
+        date: sDate,
+        startTime: sStart,
+        endTime: sEnd,
+        sessionMinutes: sMinutes,
+      });
+    }
+
+    // Resolve therapist (Dr. Ishrat Khan / General Therapy)
+    const resolved = await resolveConsultationTherapist({
+      therapistId,
+      specialty: primaryTherapy,
+    });
+    if (!resolved?.therapist) {
+      return res.status(404).json({
+        success: false,
+        message: "Consultation therapist is currently unavailable. Please contact our clinic.",
+      });
+    }
+    const { therapist, assignment, specialtyLabel } = resolved;
+
+    // Check existing account by email BEFORE modifying anything
+    const existingUser = await User.findOne({ email: cleanEmail });
+    if (existingUser && existingUser.role !== "Child") {
+      return res.status(400).json({
+        success: false,
+        code: "EMAIL_NOT_ALLOWED",
+        message:
+          "This email address cannot be used to create an appointment. Please use a different email address.",
+      });
+    }
+    if (existingUser && existingUser.isActive === false) {
+      return res.status(403).json({
+        success: false,
+        code: "ACCOUNT_INACTIVE",
+        message:
+          "This account is currently unable to book appointments. Please use a different email address or contact Healers Institution.",
+      });
+    }
+
+    const existingChildIds = existingUser ? [existingUser._id] : [];
+
+    // Live conflict & availability verification for EVERY requested slot (15-min step)
+    const availabilityCache = new Map();
+    for (const s of normalizedSessions) {
+      const cacheKey = `${s.date}:${s.sessionMinutes}`;
+      let check = availabilityCache.get(cacheKey);
+      if (!check) {
+        check = await computeFreeSlots({
+          therapistId: therapist._id,
+          childIds: existingChildIds,
+          date: s.date,
+          minutes: s.sessionMinutes,
+          step: SLOT_STEP,
+          includeBooked: false,
+        });
+        availabilityCache.set(cacheKey, check);
+      }
+
+      if (check.error) {
+        return res.status(400).json({
+          success: false,
+          message: check.error,
+        });
+      }
+
+      if (check.onLeave) {
+        return res.status(409).json({
+          success: false,
+          message: `${therapist.fullName} is on leave on ${formatDateReadable(s.date)}. Please choose another date.`,
+        });
+      }
+
+      const slotAvailable = (check.slots || []).some(
+        (free) => free.startTime === s.startTime && free.endTime === s.endTime
+      );
+      if (!slotAvailable) {
+        return res.status(409).json({
+          success: false,
+          code: "SLOT_CONFLICT",
+          message: `The selected slot (${formatTo12HourLabel(s.startTime)} - ${formatTo12HourLabel(s.endTime)} on ${formatDateReadable(s.date)}) is no longer available or conflicts with an existing booking. Please pick another slot.`,
+        });
+      }
+    }
+
+    // Resolve fee per unique session duration
+    const feeCache = new Map();
+    for (const s of normalizedSessions) {
+      if (!feeCache.has(s.sessionMinutes)) {
+        feeCache.set(
+          s.sessionMinutes,
+          await resolveSessionFeeForDuration(assignment, s.sessionMinutes)
+        );
+      }
+      const fInfo = feeCache.get(s.sessionMinutes);
+      s.fee = fInfo.fee;
+      s.feeSource = fInfo.feeSource;
+    }
+
+    // Create child account if new, or reuse existing child
+    let childDoc = existingUser;
+    let isNewAccount = false;
+    let generatedPassword = null;
+
+    if (!childDoc) {
+      generatedPassword = generateTempPassword();
+      const hashedPassword = await bcrypt.hash(generatedPassword, 10);
+      childDoc = await User.create({
+        fullName: cleanName,
+        email: cleanEmail,
+        phone: normalizedPhone,
+        password: hashedPassword,
+        role: "Child",
+        agreeTerms: true,
+        isActive: true,
+        diagnosis: String(primaryTherapy || "").trim(),
+      });
+      isNewAccount = true;
+    } else if (!childDoc.phone && normalizedPhone) {
+      childDoc.phone = normalizedPhone;
+      await childDoc.save();
+    }
+
+    // Link child to therapist assignment so therapist sees this child in their list
+    if (assignment?._id) {
+      await TherapistAssignment.updateOne(
+        { _id: assignment._id },
+        { $addToSet: { childIds: childDoc._id } }
+      );
+    }
+
+    // Insert all sessions into Scheduling grouped by (year, month)
+    const byMonth = new Map();
+    for (const s of normalizedSessions) {
+      const [year, month] = s.date.split("-").map(Number);
+      const key = `${year}-${month}`;
+      if (!byMonth.has(key)) byMonth.set(key, { year, month, items: [] });
+      byMonth.get(key).items.push(s);
+    }
+
+    const bookedRecords = [];
+    for (const { year, month, items } of byMonth.values()) {
+      let sched = await Scheduling.findOne({
+        therapistId: therapist._id,
+        year,
+        month,
+      });
+
+      if (!sched) {
+        sched = new Scheduling({
+          therapistId: therapist._id,
+          year,
+          month,
+          appointments: [],
+        });
+      }
+
+      for (const s of items) {
+        const apptObj = {
+          date: utcMidnight(s.date),
+          startTime: s.startTime,
+          endTime: s.endTime,
+          type: "custom",
+          sessionType: "regular",
+          session_status: "Upcoming",
+          therapist_attendance: "pending",
+          feeType: "per-session",
+          fee: s.fee,
+          packageId: null,
+          children: [
+            {
+              childId: childDoc._id,
+              attendance_status: "Pending",
+              feeType: "per-session",
+              fee: s.fee,
+              packageId: null,
+            },
+          ],
+        };
+        sched.appointments.push(apptObj);
+      }
+
+      await sched.save();
+
+      // Grab the newly pushed appointment IDs from the tail of sched.appointments
+      const pushed = sched.appointments.slice(-items.length);
+      items.forEach((s, idx) => {
+        bookedRecords.push({
+          appointmentId: String(pushed[idx]?._id || ""),
+          date: s.date,
+          weekday: weekdayOf(s.date),
+          startTime: s.startTime,
+          endTime: s.endTime,
+          label: `${formatTo12HourLabel(s.startTime)} - ${formatTo12HourLabel(s.endTime)}`,
+          sessionMinutes: s.sessionMinutes,
+          fee: s.fee,
+        });
+      });
+    }
+
+    const totalFee = bookedRecords.reduce((sum, r) => sum + Number(r.fee || 0), 0);
+
+    // Mark CAPTCHA nonce as consumed once booking succeeds so it cannot be replayed
+    usedCaptchaNonces.set(captchaCheck.nonce, captchaCheck.exp);
+
+    // Fetch clinic settings & active Admins for professional emails + push notifications
+    // activeAdmins
+    const [clinicSettings] = await Promise.all([
+      SystemSetting.findOne().select("clinicName address phone email").lean(),
+      // User.find({ role: "Admin", isActive: true })
+      //   .select("_id fullName email")
+      //   .lean(),
+    ]);
+
+    const clinicInfo = {
+      clinicName: clinicSettings?.clinicName || "Healers Institution",
+      address:
+        clinicSettings?.address ||
+        "House 138 Street 7, Sector-A, Shah Mansoor, Swabi, KPK Pakistan",
+      phone: clinicSettings?.phone || "+92 345 5400414",
+      email: clinicSettings?.email || "thehealerskpk@gmail.com",
+    };
+
+    const therapyLabel = String(primaryTherapy || specialtyLabel || "General Consultation").trim();
+    const firstSlotSummary = bookedRecords[0]
+      ? `${formatDateReadable(bookedRecords[0].date)} at ${bookedRecords[0].label}`
+      : "";
+    const extraSlotsText =
+      bookedRecords.length > 1 ? ` (+${bookedRecords.length - 1} more)` : "";
+
+    // 1) Send Professional Branded Email to Child / Parent
+    let emailSent = false;
+    try {
+      const childMail = buildWebsiteBookingEmail({
+        recipientRole: "child",
+        recipientName: childDoc.fullName,
+        childName: childDoc.fullName,
+        childEmail: childDoc.email,
+        childPhone: normalizedPhone,
+        therapistName: therapist.fullName,
+        primaryTherapy: therapyLabel,
+        notes,
+        bookings: bookedRecords,
+        totalFee,
+        isNewAccount,
+        generatedPassword: generatedPassword || "",
+        formatDateFn: formatDateReadable,
+        clinic: clinicInfo,
+      });
+      await sendEmail({
+        to: childDoc.email,
+        subject: childMail.subject,
+        html: childMail.html,
+      });
+      emailSent = true;
+    } catch (mailErr) {
+      console.error("Child consultation confirmation email failed:", mailErr?.message);
+    }
+
+    // 2) Send Professional Branded Email to Therapist (non-blocking)
+    if (therapist.email) {
+      const therapistMail = buildWebsiteBookingEmail({
+        recipientRole: "therapist",
+        recipientName: therapist.fullName,
+        childName: childDoc.fullName,
+        childEmail: childDoc.email,
+        childPhone: normalizedPhone,
+        therapistName: therapist.fullName,
+        primaryTherapy: therapyLabel,
+        notes,
+        bookings: bookedRecords,
+        totalFee,
+        isNewAccount,
+        formatDateFn: formatDateReadable,
+        clinic: clinicInfo,
+      });
+      sendEmail({
+        to: therapist.email,
+        subject: therapistMail.subject,
+        html: therapistMail.html,
+      }).catch((err) =>
+        console.error("Therapist website booking email failed:", err?.message)
+      );
+    }
+
+    // 3) Send Professional Branded Email to ALL Active Admins (non-blocking)
+    // for (const adminUser of activeAdmins) {
+    //   if (!adminUser?.email) continue;
+    //   const adminMail = buildWebsiteBookingEmail({
+    //     recipientRole: "admin",
+    //     recipientName: adminUser.fullName || "Admin",
+    //     childName: childDoc.fullName,
+    //     childEmail: childDoc.email,
+    //     childPhone: normalizedPhone,
+    //     therapistName: therapist.fullName,
+    //     primaryTherapy: therapyLabel,
+    //     notes,
+    //     bookings: bookedRecords,
+    //     totalFee,
+    //     isNewAccount,
+    //     formatDateFn: formatDateReadable,
+    //     clinic: clinicInfo,
+    //   });
+    //   sendEmail({
+    //     to: adminUser.email,
+    //     subject: adminMail.subject,
+    //     html: adminMail.html,
+    //   }).catch((err) =>
+    //     console.error(`Admin (${adminUser.email}) website booking email failed:`, err?.message)
+    //   );
+    // }
+
+    // 4) Send In-App + Push Notifications to Child, Therapist, and ALL Active Admins
+    const notifJobs = [];
+    notifJobs.push(
+      sendNotifications({
+        title: "Consultation Booked",
+        message: `Your ${therapyLabel} with ${therapist.fullName} is confirmed for ${firstSlotSummary}${extraSlotsText}.`,
+        type: "Appointment",
+        audience: "users",
+        users: [childDoc._id],
+        createdBy: therapist._id,
+        sendPush: true,
+      }).catch((err) => console.error("Child booking push failed:", err?.message))
+    );
+
+    notifJobs.push(
+      sendNotifications({
+        title: "New Website Consultation",
+        message: `${childDoc.fullName} booked ${therapyLabel} on ${firstSlotSummary}${extraSlotsText}.`,
+        type: "Appointment",
+        audience: "users",
+        users: [therapist._id],
+        createdBy: childDoc._id,
+        sendPush: true,
+      }).catch((err) => console.error("Therapist booking push failed:", err?.message))
+    );
+
+    // const adminIds = activeAdmins.map((a) => a._id).filter(Boolean);
+    // if (adminIds.length > 0) {
+    //   notifJobs.push(
+    //     sendNotifications({
+    //       title: "New Website Consultation Booking",
+    //       message: `${childDoc.fullName} booked ${therapyLabel} with ${therapist.fullName} on ${firstSlotSummary}${extraSlotsText}.`,
+    //       type: "Appointment",
+    //       audience: "users",
+    //       users: adminIds,
+    //       createdBy: childDoc._id,
+    //       sendPush: true,
+    //     }).catch((err) => console.error("Admin booking push failed:", err?.message))
+    //   );
+    // }
+
+    await Promise.allSettled(notifJobs);
+
+    return res.status(201).json({
+      success: true,
+      message: isNewAccount
+        ? "Consultation booked and your child account has been created! Confirmation details have been sent to your email."
+        : "Consultation booked successfully! Confirmation details have been sent to your email.",
+      data: {
+        isNewAccount,
+        emailSent,
+        child: {
+          _id: childDoc._id,
+          fullName: childDoc.fullName,
+          email: childDoc.email,
+          phone: childDoc.phone || normalizedPhone,
+        },
+        therapist: {
+          therapistId: therapist._id,
+          name: therapist.fullName,
+          specialty: specialtyLabel,
+        },
+        primaryTherapy: therapyLabel,
+        totalFee,
+        currency: "PKR",
+        bookings: bookedRecords,
+      },
+    });
+  } catch (error) {
+    console.error("bookPublicConsultation error:", error);
+    if (error.code === 11000) {
+      return res.status(409).json({
+        success: false,
+        message: "An account conflict occurred with this email. Please try again.",
+      });
+    }
+    return res.status(500).json({
+      success: false,
+      message: error.message || "Unable to complete booking right now. Please try again.",
     });
   }
 };
