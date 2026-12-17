@@ -34,12 +34,23 @@ const {
   updateVideoTitle,
   getShareStatus,
   updateVideoSharing,
+  getTherapistRescheduleSlots,
+  therapistCancelAppointments,
+  therapistPostponeAppointment,
+  getProgramGoalSuggestions,
+  getProgramServices,
+  getMyTherapistPrograms,
+  updateAndResubmitTherapistProgram,
 } = require("../controllers/therapistController");
 
 router.get("/dashboard-stats", protect, getDashboardStats);
 router.get("/get_therapist_user", protect, getTherapistUser);
 router.get("/get_child_programs/speciality/:childId", protect, getChildProgramsSpeciality);
 router.get("/get_child_programs/:childId", protect, getChildPrograms);
+router.get("/program/goal-suggestions", protect, getProgramGoalSuggestions);
+router.get("/program/services", protect, getProgramServices);
+router.get("/my-programs", protect, getMyTherapistPrograms);
+router.put("/program/:programId/resubmit", protect, updateAndResubmitTherapistProgram);
 router.post("/delete_program/:programId/add_goal", protect, addGoalToProgram);
 router.post("/add_programs", protect, AddPrograms);
 router.delete("/delete_program/:programId", protect, deleteProgram);
@@ -67,6 +78,10 @@ router.patch("/therapist-attendance/:appointmentId", protect, markTherapistAtten
 router.patch("/weekly-videos/:id/title", protect, updateVideoTitle);
 router.get("/weekly-videos/:id/share-status", protect, getShareStatus);
 router.post("/weekly-videos/:id/share", protect, updateVideoSharing);
+
+router.post("/schedule/slot-options", protect, getTherapistRescheduleSlots);
+router.post("/schedule/cancel", protect, therapistCancelAppointments);
+router.post("/schedule/postpone", protect, therapistPostponeAppointment);
 
 
 module.exports = router;

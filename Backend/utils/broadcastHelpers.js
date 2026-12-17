@@ -1,4 +1,5 @@
 const User = require("../models/User");
+const Batch = require("../models/Batch");
 
 exports.resolveRecipients = async (audience, roles, users, batchIds = []) => {
   if (audience === "all") {

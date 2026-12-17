@@ -5,6 +5,7 @@ const serviceSchema = new mongoose.Schema(
     label: { type: String, required: true, trim: true },
     color: { type: String, required: true },
     bg: { type: String, required: true },
+    allowMultipleChildren: { type: Boolean, default: false },
     isActive: { type: Boolean, default: true },
   },
   { timestamps: true }

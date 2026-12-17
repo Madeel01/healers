@@ -36,10 +36,15 @@ const MOOD_OPTIONS = [
 ];
 
 export default function AddFeedbackScreen({ navigation, route }) {
-  const { session, childId = "48291", childName = "Ali Raza", isViewOnly = false } = route?.params || {};
+  const { session, childId, childName = "", isViewOnly = false } = route?.params || {};
 
-  const resolvedChildName = session?.childId?.name || session?.childName || session?.name || childName;
-  const resolvedChildId = String(childId || session?.childId?._id || session?.childId || session?.id || "");
+  const resolvedChildName = session?.childId?.fullName || session?.childId?.name || session?.childName || session?.name || childName || "Child";
+  const resolvedChildId = String(
+    (childId && childId !== "all" ? childId : null) ||
+    session?.childId?._id ||
+    session?.childId ||
+    ""
+  );
   const resolvedTherapyType = session?.category || session?.therapyType || "Behavior";
 
   const resolvedDate = session?.createdAt

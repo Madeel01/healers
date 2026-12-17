@@ -3,6 +3,7 @@ import React, {
   useContext,
   useEffect,
   useState,
+  useMemo,
 } from 'react';
 
 import {
@@ -23,7 +24,7 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import FontAwesome5 from '@expo/vector-icons/FontAwesome5';
-
+import DateTimePicker from '@react-native-community/datetimepicker';
 import Feather from '@expo/vector-icons/Feather';
 import Ionicons from '@expo/vector-icons/Ionicons';
 import MaterialCommunityIcons from '@expo/vector-icons/MaterialCommunityIcons';
@@ -50,68 +51,61 @@ import {
 } from '../../utils/responsive';
 import MaterialIcons from '@expo/vector-icons/MaterialIcons';
 
-const MONTH_NAMES = [
-  "January",
-  "February",
-  "March",
-  "April",
-  "May",
-  "June",
-  "July",
-  "August",
-  "September",
-  "October",
-  "November",
-  "December",
+const ALL_CHILDREN_ID = "all";
+
+const DATE_FILTERS = [
+  { key: "all", label: "All", icon: "layers" },
+  { key: "today", label: "Today", icon: "sun" },
+  { key: "yesterday", label: "Yesterday", icon: "rewind" },
+  { key: "this_week", label: "This Week", icon: "calendar" },
+  { key: "custom", label: "Custom", icon: "sliders" },
 ];
 
-const MONTH_RANGES = [
-  {
-    label: "All Months",
-    months: [],
-  },
-  ...MONTH_NAMES.map((month, index) => {
-    const nextMonth = MONTH_NAMES[(index + 1) % 12];
-
-    return {
-      label: `${month} - ${nextMonth}`,
-      months: [month, nextMonth],
-    };
-  }),
+const FEEDBACK_STATUS_TABS = [
+  { key: "all", label: "All" },
+  { key: "pending", label: "Pending" },
+  { key: "done", label: "Done" },
 ];
 
-const getCurrentMonthRangeLabel = () => {
-  const currentMonthIndex = new Date().getMonth();
-
-  const currentMonth = MONTH_NAMES[currentMonthIndex];
-
-  const matchedRange = MONTH_RANGES.find(
-    (item) => item.months?.[0] === currentMonth,
-  );
-
-  return matchedRange?.label
-    || "All Months";
+const pad2 = (n) => String(n).padStart(2, "0");
+const toDateKey = (d) =>
+  `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+const fromDateKey = (k) => {
+  if (!k || !/^\d{4}-\d{2}-\d{2}$/.test(k)) return new Date();
+  const [y, m, d] = k.split("-").map(Number);
+  return new Date(y, m - 1, d);
+};
+const formatDisplayDate = (k) => {
+  if (!k || !/^\d{4}-\d{2}-\d{2}$/.test(k)) return "Select Date";
+  const [y, m, d] = k.split("-");
+  return `${d}-${m}-${y}`;
 };
 
 export default function FeedbackManagementScreen({ navigation }) {
   const { user } = useContext(AuthContext);
   const insets = useSafeAreaInsets();
 
-  const [selectedRange, setSelectedRange] = useState(getCurrentMonthRangeLabel);
+  const [dateFilter, setDateFilter] = useState("all"); // "all" | "today" | "yesterday" | "this_week" | "custom"
+  const [statusFilter, setStatusFilter] = useState("all"); // "all" | "pending" | "done"
+  const [customFromDate, setCustomFromDate] = useState(toDateKey(new Date()));
+  const [customToDate, setCustomToDate] = useState(toDateKey(new Date()));
+  const [activeDatePicker, setActiveDatePicker] = useState(null); // "from" | "to" | null
+
   const [childDropdownVisible, setChildDropdownVisible] = useState(false);
-  const [monthDropdownVisible, setMonthDropdownVisible] = useState(false);
   const [replyModalVisible, setReplyModalVisible] = useState(false);
   const [children, setChildren] = useState([]);
   const [feedbackData, setFeedbackData] = useState([]);
   const [loadingFeedback, setLoadingFeedback] = useState(false);
-  const [selectedChildId, setSelectedChildId] = useState(null);
+  const [selectedChildId, setSelectedChildId] = useState(ALL_CHILDREN_ID);
   const [selectedFeedback, setSelectedFeedback] = useState(null);
-  const [replyMessage, setReplyMessage] = useState("");
   const [sendingReply, setSendingReply] = useState(false);
   const [stats, setStats] = useState({ totalChildren: 0, totalSessions: 0, totalFeedbackDone: 0 });
   const [loadingReplies, setLoadingReplies] = useState(false);
   const [replies, setReplies] = useState([]);
   const [replyText, setReplyText] = useState("");
+  const [childSearch, setChildSearch] = useState("");
+
+  const isAllChildren = selectedChildId === ALL_CHILDREN_ID;
 
   useEffect(() => {
     fetchChildren();
@@ -215,87 +209,69 @@ export default function FeedbackManagementScreen({ navigation }) {
   useFocusEffect(
     useCallback(() => {
       if (selectedChildId) {
+        if (dateFilter === "custom" && (!customFromDate || !customToDate)) return;
         fetchFeedbackData();
       }
-    }, [selectedChildId, selectedRange]),
+    }, [selectedChildId, dateFilter, customFromDate, customToDate]),
   );
 
   const fetchChildren = async () => {
     try {
       const ID = user?.id || user?._id;
-
-      const responseData = await therapistUsers({
-        filter: ID,
-      });
-
+      const responseData = await therapistUsers({ filter: ID });
       const fetchedUsers = responseData?.data || [];
-
       setChildren(fetchedUsers);
-
-      if (
-        fetchedUsers.length > 0
-        && !selectedChildId
-      ) {
-        const initialChildId = fetchedUsers[0]._id
-          || fetchedUsers[0].id;
-
-        setSelectedChildId(
-          initialChildId,
-        );
-      }
     } catch (error) {
-      console.error(
-        "Error fetching children:",
-        error,
-      );
+      console.error("Error fetching children:", error);
     }
   };
 
   const fetchFeedbackData = async () => {
     try {
       setLoadingFeedback(true);
-
       const ID = user?.id || user?._id;
 
-      const response = await feedbackManagement(
-        ID,
-        selectedChildId,
-        selectedRange,
-      );
+      const response = await feedbackManagement(ID, selectedChildId, {
+        dateFilter,
+        fromDate: customFromDate,
+        toDate: customToDate,
+      });
 
       if (!response?.success) {
         setFeedbackData([]);
+        setStats({ totalChildren: 0, totalSessions: 0, totalFeedbackDone: 0 });
         return;
       }
 
-      const {
-        data,
-        stats: responseStats,
-      } = response;
-
+      const { data, stats: responseStats } = response;
       setStats({
-        totalChildren: responseStats?.totalChildren
-          || 0,
-        totalSessions: responseStats?.totalSessions
-          || 0,
-        totalFeedbackDone: responseStats?.totalFeedbackDone
-          || 0,
+        totalChildren: responseStats?.totalChildren || 0,
+        totalSessions: responseStats?.totalSessions || 0,
+        totalFeedbackDone: responseStats?.totalFeedbackDone || 0,
       });
-
-      setFeedbackData(
-        Array.isArray(data)
-          ? data
-          : [],
-      );
+      setFeedbackData(Array.isArray(data) ? data : []);
     } catch (error) {
-      console.error(
-        "Error fetching feedback data:",
-        error,
-      );
-
+      console.error("Error fetching feedback data:", error);
       setFeedbackData([]);
     } finally {
       setLoadingFeedback(false);
+    }
+  };
+
+  const handleCustomDatePick = (event, pickedDate) => {
+    if (Platform.OS === "android") setActiveDatePicker(null);
+    if (!pickedDate) return;
+    const key = toDateKey(pickedDate);
+    if (activeDatePicker === "from") {
+      setCustomFromDate(key);
+      if (customToDate && key > customToDate) {
+        setCustomToDate(key);
+      }
+    } else if (activeDatePicker === "to") {
+      setCustomToDate(key);
+      if (customFromDate && key < customFromDate) {
+        setCustomFromDate(key);
+      }
     }
   };
 
@@ -493,6 +469,41 @@ export default function FeedbackManagementScreen({ navigation }) {
       );
     }
   };
+  
+
+  const filteredChildren = useMemo(() => {
+    const q = childSearch.trim().toLowerCase();
+    if (!q) return children;
+    return children.filter((c) => {
+      const name = String(c?.fullName || c?.name || "").toLowerCase();
+      const father = String(c?.fatherName || "").toLowerCase();
+      return name.includes(q) || father.includes(q);
+    });
+  }, [children, childSearch]);
+
+  const rawSessionsAll = useMemo(() => {
+    if (isAllChildren) {
+      return feedbackData
+        .flatMap((childObj) => childObj.sessions || [])
+        .sort((a, b) => {
+          const keyA = a.dateKey || String(a.rawDate || "").slice(0, 10);
+          const keyB = b.dateKey || String(b.rawDate || "").slice(0, 10);
+          const cmp = keyB.localeCompare(keyA);
+          if (cmp !== 0) return cmp;
+          return String(b.startTime || "").localeCompare(String(a.startTime || ""));
+        });
+    }
+    const matched =
+      feedbackData.find((item) => String(item.id) === String(selectedChildId)) ||
+      feedbackData[0];
+    return matched?.sessions || [];
+  }, [isAllChildren, feedbackData, selectedChildId]);
+
+  const statusCounts = useMemo(() => {
+    const done = rawSessionsAll.filter((s) => Boolean(s.isDone)).length;
+    const total = rawSessionsAll.length;
+    return { all: total, pending: total - done, done };
+  }, [rawSessionsAll]);
 
   return (
     <View style={[styles.mainContainer, commonStyles.container]}>
@@ -517,13 +528,10 @@ export default function FeedbackManagementScreen({ navigation }) {
               style={styles.searchIcon}
             />
 
-            <Text
-              style={styles.selectedChildText}
-              numberOfLines={1}
-            >
-              {activeChild?.name
-                || activeChild?.fullName
-                || "Select Child"}
+            <Text style={styles.selectedChildText} numberOfLines={1}>
+              {isAllChildren
+                ? "All Children"
+                : activeChild?.name || activeChild?.fullName || "Select Child"}
             </Text>
 
             <Feather
@@ -551,7 +559,7 @@ export default function FeedbackManagementScreen({ navigation }) {
             />
           </TouchableOpacity>
         </View>
-
+      {!isAllChildren && (
         <View
           style={styles.childInfoCard}
         >
@@ -604,6 +612,7 @@ export default function FeedbackManagementScreen({ navigation }) {
             </View>
           </View>
         </View>
+      )}
 
         <View style={styles.statsCard}>
           <View style={styles.statBox}>
@@ -652,39 +661,187 @@ export default function FeedbackManagementScreen({ navigation }) {
           </View>
         </View>
 
-        <View
-          style={styles.dateHeaderBanner}
-        >
-          <TouchableOpacity
-            style={styles.dateDropdownBtn}
-            activeOpacity={0.7}
-            onPress={() =>
-              setMonthDropdownVisible(
-                true,
-              )}
-          >
-            <Text
-              style={styles.dateDropdownText}
-            >
-              {selectedRange}
-            </Text>
-
-            <Feather
-              name="chevron-down"
-              size={fontSize(20)}
-              color="#FFFFFF"
-            />
-          </TouchableOpacity>
-
-          <View
-            style={styles.feedbackPillBtn}
-          >
-            <Text
-              style={styles.feedbackPillText}
-            >
-              Feedback
-            </Text>
+                {/* Upgraded Interactive Filter Bar */}
+        <View style={styles.filterCardWrap}>
+          {/* 3 Interactive Status Filter Tiles with Live Counts */}
+          <View style={styles.statusTilesRow}>
+            {[
+              {
+                key: "all",
+                label: "All",
+                count: statusCounts.all,
+                icon: "grid",
+                activeBg: "#0B4A6F",
+                tint: "#0B4A6F",
+                softBg: "#EFF6FF",
+              },
+              {
+                key: "pending",
+                label: "Pending",
+                count: statusCounts.pending,
+                icon: "clock",
+                activeBg: "#D97706",
+                tint: "#D97706",
+                softBg: "#FEF3C7",
+              },
+              {
+                key: "done",
+                label: "Done",
+                count: statusCounts.done,
+                icon: "check-circle",
+                activeBg: "#00725E",
+                tint: "#00725E",
+                softBg: "#DCFCE7",
+              },
+            ].map((tab) => {
+              const active = statusFilter === tab.key;
+              return (
+                <TouchableOpacity
+                  key={tab.key}
+                  activeOpacity={0.85}
+                  onPress={() => setStatusFilter(tab.key)}
+                  style={[
+                    styles.statusTile,
+                    active
+                      ? { backgroundColor: tab.activeBg, borderColor: tab.activeBg }
+                      : { backgroundColor: "#FFFFFF", borderColor: "#E2E8F0" },
+                  ]}
+                >
+                  <View
+                    style={[
+                      styles.statusTileIcon,
+                      {
+                        backgroundColor: active
+                          ? "rgba(255,255,255,0.22)"
+                          : tab.softBg,
+                      },
+                    ]}
+                  >
+                    <Feather
+                      name={tab.icon}
+                      size={fontSize(13)}
+                      color={active ? "#FFFFFF" : tab.tint}
+                    />
+                  </View>
+                  <Text
+                    style={[
+                      styles.statusTileLabel,
+                      { color: active ? "#FFFFFF" : "#334155" },
+                    ]}
+                    numberOfLines={1}
+                  >
+                    {tab.label}
+                  </Text>
+                  {/* <View
+                    style={[
+                      styles.statusCountPill,
+                      {
+                        backgroundColor: active
+                          ? "rgba(255,255,255,0.25)"
+                          : tab.softBg,
+                      },
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.statusCountText,
+                        { color: active ? "#FFFFFF" : tab.tint },
+                      ]}
+                    >
+                      {tab.count}
+                    </Text>
+                  </View> */}
+                </TouchableOpacity>
+              );
+            })}
           </View>
+
+          {/* Divider */}
+          <View style={styles.filterDivider} />
+
+          {/* Date Range Filter Row */}
+          <View style={styles.dateHeaderRow}>
+            <Feather name="calendar" size={fontSize(13)} color="#64748B" />
+            <Text style={styles.dateHeaderLabel}>Period</Text>
+            {dateFilter !== "all" && (
+              <TouchableOpacity
+                style={styles.resetDateBtn}
+                onPress={() => setDateFilter("all")}
+              >
+                <Text style={styles.resetDateText}>Reset</Text>
+              </TouchableOpacity>
+            )}
+          </View>
+
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={styles.dateChipsRow}
+          >
+            {DATE_FILTERS.map((f) => {
+              const active = dateFilter === f.key;
+              return (
+                <TouchableOpacity
+                  key={f.key}
+                  style={[styles.dateChip, active && styles.dateChipActive]}
+                  activeOpacity={0.82}
+                  onPress={() => setDateFilter(f.key)}
+                >
+                  <Feather
+                    name={f.icon}
+                    size={fontSize(12)}
+                    color={active ? "#FFFFFF" : "#475569"}
+                    style={{ marginRight: 5 }}
+                  />
+                  <Text
+                    style={[
+                      styles.dateChipText,
+                      active && styles.dateChipTextActive,
+                    ]}
+                  >
+                    {f.label}
+                  </Text>
+                </TouchableOpacity>
+              );
+            })}
+          </ScrollView>
+
+          {/* Custom Date From -> To Card */}
+          {dateFilter === "custom" && (
+            <View style={styles.customRangeRow}>
+              <TouchableOpacity
+                style={styles.customDateBtn}
+                activeOpacity={0.8}
+                onPress={() => setActiveDatePicker("from")}
+              >
+                <Text style={styles.customDateLabel}>FROM DATE</Text>
+                <View style={styles.customDateValueRow}>
+                  <Feather name="calendar" size={fontSize(13)} color={colors.primary} />
+                  <Text style={styles.customDateValue}>
+                    {formatDisplayDate(customFromDate)}
+                  </Text>
+                </View>
+              </TouchableOpacity>
+
+              <View style={styles.arrowCircle}>
+                <Feather name="arrow-right" size={fontSize(13)} color={colors.primary} />
+              </View>
+
+              <TouchableOpacity
+                style={styles.customDateBtn}
+                activeOpacity={0.8}
+                onPress={() => setActiveDatePicker("to")}
+              >
+                <Text style={styles.customDateLabel}>TO DATE</Text>
+                <View style={styles.customDateValueRow}>
+                  <Feather name="calendar" size={fontSize(13)} color={colors.primary} />
+                  <Text style={styles.customDateValue}>
+                    {formatDisplayDate(customToDate)}
+                  </Text>
+                </View>
+              </TouchableOpacity>
+            </View>
+          )}
         </View>
 
         {loadingFeedback
@@ -706,17 +863,27 @@ export default function FeedbackManagementScreen({ navigation }) {
             </View>
           )
           : (() => {
-            const childFeedback = feedbackData.find(
-              (item) =>
-                String(item.id)
-                  === String(
-                    selectedChildId,
-                  ),
-            )
-              || feedbackData[0];
+             const rawSessions = isAllChildren
+              ? feedbackData
+                  .flatMap((childObj) => childObj.sessions || [])
+                  .sort((a, b) => {
+                    const keyA = a.dateKey || String(a.rawDate || "").slice(0, 10);
+                    const keyB = b.dateKey || String(b.rawDate || "").slice(0, 10);
+                    const cmp = keyB.localeCompare(keyA);
+                    if (cmp !== 0) return cmp;
+                    return String(b.startTime || "").localeCompare(String(a.startTime || ""));
+                  })
+              : (
+                  feedbackData.find(
+                    (item) => String(item.id) === String(selectedChildId),
+                  ) || feedbackData[0]
+                )?.sessions || [];
 
-            const sessions = childFeedback?.sessions
-              || [];
+            const sessions = rawSessions.filter((s) => {
+              if (statusFilter === "done") return Boolean(s.isDone);
+              if (statusFilter === "pending") return !s.isDone;
+              return true;
+            });
 
             const isFutureDate = (
               dateVal,
@@ -790,7 +957,7 @@ export default function FeedbackManagementScreen({ navigation }) {
 
                       return (
                         <View
-                          key={item.id}
+                          key={`${item.id}-${item.childId}`}
                           style={styles.sessionCard}
                         >
                           <View
@@ -910,7 +1077,7 @@ export default function FeedbackManagementScreen({ navigation }) {
                                         "AddFeedback",
                                         {
                                           session: item,
-                                          childId: selectedChildId,
+                                          childId: item.childId || selectedChildId,
                                         },
                                       )}
                                   >
@@ -934,7 +1101,7 @@ export default function FeedbackManagementScreen({ navigation }) {
                       <Text
                         style={styles.emptyText}
                       >
-                        No sessions found for {selectedRange}
+                        No sessions found for the selected filter
                       </Text>
                     </View>
                   )}
@@ -943,175 +1110,182 @@ export default function FeedbackManagementScreen({ navigation }) {
           })()}
       </ScrollView>
 
-      <Modal
+            <Modal
         visible={childDropdownVisible}
         transparent
-        animationType="fade"
-        onRequestClose={() =>
-          setChildDropdownVisible(
-            false,
-          )}
+        animationType="slide"
+        statusBarTranslucent
+        onRequestClose={() => setChildDropdownVisible(false)}
       >
-        <TouchableWithoutFeedback
-          onPress={() =>
-            setChildDropdownVisible(
-              false,
-            )}
+        <KeyboardAvoidingView
+          style={styles.childPickerOverlay}
+          behavior={Platform.OS === "ios" ? "padding" : "height"}
         >
-          <View
-            style={styles.modalOverlay}
-          >
-            <TouchableWithoutFeedback>
-              <View
-                style={styles.dropdownMenu}
-              >
-                <Text
-                  style={styles.dropdownMenuTitle}
+          <TouchableOpacity
+            style={{ flex: 1 }}
+            activeOpacity={1}
+            onPress={() => setChildDropdownVisible(false)}
+          />
+          <View style={styles.childPickerSheet}>
+            <View style={styles.childPickerHeader}>
+              <Text style={styles.childPickerTitle}>Select Child</Text>
+              <TouchableOpacity onPress={() => setChildDropdownVisible(false)}>
+                <Feather name="x" size={fontSize(20)} color="#64748B" />
+              </TouchableOpacity>
+            </View>
+
+            {/* Live Child Search Box */}
+            <View style={styles.childSearchBox}>
+              <Feather name="search" size={fontSize(16)} color="#64748B" />
+              <TextInput
+                style={styles.childSearchInput}
+                placeholder="Search child or parent name..."
+                placeholderTextColor="#94A3B8"
+                value={childSearch}
+                onChangeText={setChildSearch}
+              />
+              {!!childSearch && (
+                <TouchableOpacity onPress={() => setChildSearch("")}>
+                  <Feather name="x-circle" size={fontSize(16)} color="#94A3B8" />
+                </TouchableOpacity>
+              )}
+            </View>
+
+            <ScrollView
+              style={{ maxHeight: hp(340) }}
+              showsVerticalScrollIndicator
+              keyboardShouldPersistTaps="handled"
+            >
+              {/* All Children Option */}
+              {(!childSearch.trim() ||
+                "all children".includes(childSearch.trim().toLowerCase())) && (
+                <TouchableOpacity
+                  style={[
+                    styles.dropdownOption,
+                    isAllChildren && styles.dropdownOptionSelected,
+                  ]}
+                  onPress={() => {
+                    setSelectedChildId(ALL_CHILDREN_ID);
+                    setChildSearch("");
+                    setChildDropdownVisible(false);
+                  }}
                 >
-                  Select Child
-                </Text>
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                    <Feather name="users" size={fontSize(15)} color={isAllChildren ? "#1669A9" : "#64748B"} />
+                    <Text
+                      style={[
+                        styles.dropdownOptionText,
+                        isAllChildren && styles.dropdownOptionTextSelected,
+                      ]}
+                    >
+                      All Children ({children.length})
+                    </Text>
+                  </View>
+                  {isAllChildren && (
+                    <Feather name="check" size={fontSize(18)} color="#1669A9" />
+                  )}
+                </TouchableOpacity>
+              )}
 
-                {children.map(
-                  (child) => {
-                    const currentId = child._id
-                      || child.id;
-
-                    const isSelected = String(currentId)
-                      === String(
-                        selectedChildId,
-                      );
-
-                    return (
-                      <TouchableOpacity
-                        key={currentId}
-                        style={[
-                          styles.dropdownOption,
-                          isSelected
-                          && styles.dropdownOptionSelected,
-                        ]}
-                        onPress={() => {
-                          setSelectedChildId(
-                            currentId,
-                          );
-
-                          setChildDropdownVisible(
-                            false,
-                          );
-                        }}
-                      >
+              {filteredChildren.length === 0 ? (
+                <Text style={styles.noChildMatchText}>No matching child found.</Text>
+              ) : (
+                filteredChildren.map((child) => {
+                  const currentId = child._id || child.id;
+                  const isSelected = String(currentId) === String(selectedChildId);
+                  return (
+                    <TouchableOpacity
+                      key={currentId}
+                      style={[
+                        styles.dropdownOption,
+                        isSelected && styles.dropdownOptionSelected,
+                      ]}
+                      onPress={() => {
+                        setSelectedChildId(currentId);
+                        setChildSearch("");
+                        setChildDropdownVisible(false);
+                      }}
+                    >
+                      <View style={{ flex: 1 }}>
                         <Text
                           style={[
                             styles.dropdownOptionText,
-                            isSelected
-                            && styles.dropdownOptionTextSelected,
+                            isSelected && styles.dropdownOptionTextSelected,
                           ]}
+                          numberOfLines={1}
                         >
-                          {child?.name
-                            || child
-                              ?.fullName}
+                          {child?.name || child?.fullName}
                         </Text>
-
-                        {isSelected && (
-                          <Feather
-                            name="check"
-                            size={fontSize(18)}
-                            color="#1669A9"
-                          />
-                        )}
-                      </TouchableOpacity>
-                    );
-                  },
-                )}
-              </View>
-            </TouchableWithoutFeedback>
-          </View>
-        </TouchableWithoutFeedback>
-      </Modal>
-
-      <Modal
-        visible={monthDropdownVisible}
-        transparent
-        animationType="fade"
-        onRequestClose={() =>
-          setMonthDropdownVisible(
-            false,
-          )}
-      >
-        <TouchableWithoutFeedback
-          onPress={() =>
-            setMonthDropdownVisible(
-              false,
-            )}
-        >
-          <View
-            style={styles.modalOverlay}
-          >
-            <TouchableWithoutFeedback>
-              <View
-                style={styles.dropdownMenu}
-              >
-                <Text
-                  style={styles.dropdownMenuTitle}
-                >
-                  Select Month Range
-                </Text>
-
-                <ScrollView
-                  style={{
-                    maxHeight: 300,
-                  }}
-                  showsVerticalScrollIndicator
-                >
-                  {MONTH_RANGES.map(
-                    (rangeObj) => {
-                      const isSelected = rangeObj.label
-                        === selectedRange;
-
-                      return (
-                        <TouchableOpacity
-                          key={rangeObj.label}
-                          style={[
-                            styles.dropdownOption,
-                            isSelected
-                            && styles.dropdownOptionSelected,
-                          ]}
-                          onPress={() => {
-                            setSelectedRange(
-                              rangeObj.label,
-                            );
-
-                            setMonthDropdownVisible(
-                              false,
-                            );
-                          }}
-                        >
-                          <Text
-                            style={[
-                              styles.dropdownOptionText,
-                              isSelected
-                              && styles.dropdownOptionTextSelected,
-                            ]}
-                          >
-                            {rangeObj.label}
+                        {!!child?.fatherName && (
+                          <Text style={styles.childFatherSub} numberOfLines={1}>
+                            Parent: {child.fatherName}
                           </Text>
-
-                          {isSelected && (
-                            <Feather
-                              name="check"
-                              size={fontSize(18)}
-                              color="#006B5D"
-                            />
-                          )}
-                        </TouchableOpacity>
-                      );
-                    },
-                  )}
-                </ScrollView>
-              </View>
-            </TouchableWithoutFeedback>
+                        )}
+                      </View>
+                      {isSelected && (
+                        <Feather name="check" size={fontSize(18)} color="#1669A9" />
+                      )}
+                    </TouchableOpacity>
+                  );
+                })
+              )}
+            </ScrollView>
           </View>
-        </TouchableWithoutFeedback>
+        </KeyboardAvoidingView>
       </Modal>
+
+      {!!activeDatePicker &&
+        (Platform.OS === "ios" ? (
+          <Modal
+            visible={!!activeDatePicker}
+            transparent
+            animationType="slide"
+            onRequestClose={() => setActiveDatePicker(null)}
+          >
+            <View style={styles.modalOverlay}>
+              <View style={styles.dropdownMenu}>
+                <View style={styles.customPickerHeader}>
+                  <Text style={styles.dropdownMenuTitle}>
+                    {activeDatePicker === "from" ? "Select From Date" : "Select To Date"}
+                  </Text>
+                  <TouchableOpacity onPress={() => setActiveDatePicker(null)}>
+                    <Text style={styles.customPickerDone}>Done</Text>
+                  </TouchableOpacity>
+                </View>
+                <DateTimePicker
+                  key={`fb-date-${activeDatePicker}`}
+                  value={fromDateKey(
+                    activeDatePicker === "from" ? customFromDate : customToDate,
+                  )}
+                  mode="date"
+                  display="spinner"
+                  minimumDate={
+                    activeDatePicker === "to" && customFromDate
+                      ? fromDateKey(customFromDate)
+                      : undefined
+                  }
+                  onValueChange={handleCustomDatePick}
+                />
+              </View>
+            </View>
+          </Modal>
+        ) : (
+          <DateTimePicker
+            key={`fb-date-${activeDatePicker}`}
+            value={fromDateKey(
+              activeDatePicker === "from" ? customFromDate : customToDate,
+            )}
+            mode="date"
+            display="default"
+            minimumDate={
+              activeDatePicker === "to" && customFromDate
+                ? fromDateKey(customFromDate)
+                : undefined
+            }
+            onValueChange={handleCustomDatePick}
+            onDismiss={() => setActiveDatePicker(null)}
+          />
+        ))}
 
       <Modal
         visible={replyModalVisible}
@@ -2247,4 +2421,255 @@ fbApptText: {
   fontFamily: fonts.regular,
   color: "#64748B",
 },
+  filterSectionCard: {
+    backgroundColor: "#FFFFFF",
+    borderRadius: wp(14),
+    padding: wp(12),
+    marginBottom: hp(12),
+    borderWidth: 1,
+    borderColor: "#E2E8F0",
+  },
+  filterTopRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    marginBottom: hp(10),
+  },
+  filterSectionTitle: {
+    fontSize: fontSize(15),
+    fontFamily: fonts.bold,
+    color: "#0F172A",
+  },
+  statusSegment: {
+    flexDirection: "row",
+    backgroundColor: "#F1F5F9",
+    borderRadius: wp(10),
+    padding: 3,
+    gap: 4,
+  },
+  statusTabBtn: {
+    paddingHorizontal: wp(10),
+    paddingVertical: hp(5),
+    borderRadius: wp(8),
+  },
+  statusTabBtnActive: {
+    backgroundColor: colors.primary,
+  },
+  statusTabText: {
+    fontSize: fontSize(11),
+    fontFamily: fonts.semiBold,
+    color: "#64748B",
+  },
+  statusTabTextActive: {
+    color: "#FFFFFF",
+  },
+  dateChipsRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: wp(8),
+    paddingVertical: hp(2),
+  },
+  dateChip: {
+    flexDirection: "row",
+    alignItems: "center",
+    paddingHorizontal: wp(12),
+    paddingVertical: hp(7),
+    borderRadius: wp(20),
+    backgroundColor: "#F8FAFC",
+    borderWidth: 1,
+    borderColor: "#CBD5E1",
+  },
+  dateChipActive: {
+    backgroundColor: colors.primary,
+    borderColor: colors.primary,
+  },
+  dateChipText: {
+    fontSize: fontSize(12),
+    fontFamily: fonts.semiBold,
+    color: "#475569",
+  },
+  dateChipTextActive: {
+    color: "#FFFFFF",
+  },
+  customRangeRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: wp(8),
+    marginTop: hp(10),
+    paddingTop: hp(10),
+    borderTopWidth: 1,
+    borderTopColor: "#F1F5F9",
+  },
+  customDateBtn: {
+    flex: 1,
+    backgroundColor: "#F8FAFC",
+    borderWidth: 1,
+    borderColor: "#CBD5E1",
+    borderRadius: wp(10),
+    paddingHorizontal: wp(10),
+    paddingVertical: hp(8),
+  },
+  customDateLabel: {
+    fontSize: fontSize(10),
+    fontFamily: fonts.medium,
+    color: "#64748B",
+    marginBottom: 2,
+  },
+  customDateValueRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: wp(6),
+  },
+  customDateValue: {
+    fontSize: fontSize(12),
+    fontFamily: fonts.semiBold,
+    color: "#0F172A",
+  },
+  customPickerHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+  },
+  customPickerDone: {
+    fontSize: fontSize(14),
+    fontFamily: fonts.bold,
+    color: colors.primary,
+  },
+    filterCardWrap: {
+    backgroundColor: "#FFFFFF",
+    borderRadius: wp(16),
+    padding: wp(12),
+    marginBottom: hp(14),
+    borderWidth: 1,
+    borderColor: "#E2E8F0",
+    shadowColor: "#0F172A",
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.05,
+    shadowRadius: 6,
+    elevation: 2,
+  },
+  statusTilesRow: {
+    flexDirection: "row",
+    gap: wp(8),
+  },
+  statusTile: {
+    flex: 1,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: wp(5),
+    paddingVertical: hp(9),
+    paddingHorizontal: wp(6),
+    borderRadius: wp(12),
+    borderWidth: 1,
+  },
+  statusTileIcon: {
+    width: wp(22),
+    height: wp(22),
+    borderRadius: wp(11),
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  statusTileLabel: {
+    fontSize: fontSize(11),
+    fontFamily: fonts.bold,
+  },
+  statusCountPill: {
+    paddingHorizontal: wp(6),
+    paddingVertical: hp(2),
+    borderRadius: wp(10),
+  },
+  statusCountText: {
+    fontSize: fontSize(10),
+    fontFamily: fonts.bold,
+  },
+  filterDivider: {
+    height: 1,
+    backgroundColor: "#F1F5F9",
+    marginVertical: hp(10),
+  },
+  dateHeaderRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: wp(6),
+    marginBottom: hp(8),
+  },
+  dateHeaderLabel: {
+    fontSize: fontSize(12),
+    fontFamily: fonts.semiBold,
+    color: "#64748B",
+    flex: 1,
+  },
+  resetDateBtn: {
+    paddingHorizontal: wp(8),
+    paddingVertical: hp(2),
+    borderRadius: wp(8),
+    backgroundColor: "#FEE2E2",
+  },
+  resetDateText: {
+    fontSize: fontSize(10),
+    fontFamily: fonts.semiBold,
+    color: "#DC2626",
+  },
+  arrowCircle: {
+    width: wp(26),
+    height: wp(26),
+    borderRadius: wp(13),
+    backgroundColor: "#EFF6FF",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  childPickerOverlay: {
+    flex: 1,
+    backgroundColor: "rgba(15, 23, 42, 0.45)",
+    justifyContent: "flex-end",
+  },
+  childPickerSheet: {
+    backgroundColor: "#FFFFFF",
+    borderTopLeftRadius: wp(20),
+    borderTopRightRadius: wp(20),
+    padding: wp(16),
+    paddingBottom: Platform.OS === "ios" ? 28 : 16,
+    maxHeight: "78%",
+  },
+  childPickerHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    marginBottom: hp(10),
+  },
+  childPickerTitle: {
+    fontSize: fontSize(16),
+    fontFamily: fonts.bold,
+    color: "#0F172A",
+  },
+  childSearchBox: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: wp(8),
+    backgroundColor: "#F1F5F9",
+    borderRadius: wp(10),
+    paddingHorizontal: wp(12),
+    paddingVertical: hp(8),
+    marginBottom: hp(10),
+  },
+  childSearchInput: {
+    flex: 1,
+    fontSize: fontSize(14),
+    fontFamily: fonts.regular,
+    color: "#0F172A",
+    paddingVertical: 2,
+  },
+  childFatherSub: {
+    fontSize: fontSize(11),
+    fontFamily: fonts.regular,
+    color: "#64748B",
+    marginTop: 1,
+  },
+  noChildMatchText: {
+    textAlign: "center",
+    color: "#94A3B8",
+    fontFamily: fonts.regular,
+    paddingVertical: hp(20),
+  },
 });

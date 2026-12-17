@@ -75,6 +75,10 @@ const {
   createAdditionalSession,
   getProgramTherapists,
   getProgramTherapistChildren,
+  getPendingPrograms,
+  getPendingProgramsCount,
+  approveProgramRequest,
+  rejectProgramRequest,
   sendFeedbackReminderNotification,
   // markAllLeavesSeen,
   uploadChildDocument,
@@ -140,6 +144,10 @@ router.put("/manager/:id", protect, checkRole("Admin"),updateManager);
 router.delete("/manager/:id", protect, checkRole("Admin"),deleteManager);
 router.get("/program/therapists", protect, requirePermission("programbuilder"),getProgramTherapists);
 router.get("/program/therapists/:therapistId/children", protect, requirePermission("programbuilder"),getProgramTherapistChildren);
+router.get("/program/pending", protect, requirePermission("programbuilder"),getPendingPrograms);
+router.get("/program/pending-count", protect, requirePermission("programbuilder"),getPendingProgramsCount);
+router.patch("/program/:programId/approve", protect, requirePermission("programbuilder"),approveProgramRequest);
+router.patch("/program/:programId/reject", protect, requirePermission("programbuilder"),rejectProgramRequest);
 router.post("/therapists", protect, requirePermission("therapists"),createTherapist);
 router.put("/therapists/:id", protect, requirePermission("therapists"),updateTherapist);
 router.delete("/therapists/:id", protect, requirePermission("therapists"),deleteTherapist);

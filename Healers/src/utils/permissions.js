@@ -51,11 +51,12 @@ export const ADMIN_ONLY = [
 ];
 
 export const canOpenScreen = (role, permissions, screenName) => {
-  if (role === "Admin") return true;
-  if (role !== "Manager") return false;
+  const r = String(role || "").trim().toLowerCase();
+  if (r === "admin" || r === "superadmin") return true;
+  if (r !== "manager") return false;
   if (ADMIN_ONLY.includes(screenName)) return false;
 
   const needed = SCREEN_PERMISSION[screenName];
-  if (!needed) return true;                      
+  if (!needed) return true;
   return (permissions || []).includes(needed);
 };

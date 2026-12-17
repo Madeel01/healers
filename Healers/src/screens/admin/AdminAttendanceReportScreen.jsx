@@ -59,9 +59,11 @@ const STATUS_OPTIONS = [
 
 const canEditRecord = (item, type) => {
   const current = normalizeStatus(getStatus(item, type));
-  if (current === "cancelled" || current === "postponed") return false;
-  return !!item?.date && item.date <= getDateKey(new Date());
+  if (current === "cancelled" || current === "cancel" || current === "postponed") return false;
+  const itemKey = String(item?.date || "").slice(0, 10);
+  return /^\d{4}-\d{2}-\d{2}$/.test(itemKey) && itemKey <= getDateKey(new Date());
 };
+
 const getDateKey = (date) => {
   const year = date.getFullYear();
   const month = String(date.getMonth() + 1).padStart(2, "0");
@@ -256,6 +258,7 @@ const getRecordKey = (item, index, attendanceType) => {
     ? therapistId || item?.userId
     : childId;
 
+  const hasStableId = Boolean(appointmentId || attendanceId || recordId);
   const uniqueParts = [
     attendanceType,
     attendanceId || "",
@@ -263,7 +266,7 @@ const getRecordKey = (item, index, attendanceType) => {
     personId || "",
     recordId || "",
     date,
-    index,
+    ...(hasStableId ? [] : [index]),
   ];
 
   return uniqueParts.join("-");
@@ -291,6 +294,7 @@ const AdminAttendanceReportScreen = ({ navigation }) => {
   const [hasMore, setHasMore] = useState(false);
 
   const [selectedUser, setSelectedUser] = useState(null);
+  const [statusFilter, setStatusFilter] = useState("all"); // "all" | "present" | "absent" | "pending"
   const [userPickerOpen, setUserPickerOpen] = useState(false);
   const [userSearch, setUserSearch] = useState("");
   const [userOptions, setUserOptions] = useState([]);
@@ -391,6 +395,7 @@ const AdminAttendanceReportScreen = ({ navigation }) => {
               ? { therapistId: selectedUser._id }
               : { childId: selectedUser._id }
             : {}),
+          ...(statusFilter !== "all" ? { status: statusFilter } : {}),
         };
 
         const response = await getAdminAttendanceApi(params);
@@ -460,7 +465,7 @@ const AdminAttendanceReportScreen = ({ navigation }) => {
         }
       }
     },
-    [attendanceType, selectedDate, selectedUser],
+    [attendanceType, selectedDate, selectedUser, statusFilter],
   );
 
   useFocusEffect(
@@ -509,6 +514,7 @@ const AdminAttendanceReportScreen = ({ navigation }) => {
       }));
 
       setEditTarget(null);
+      await fetchAttendance(true, true);
     } catch (e) {
       Alert.alert("Could not update", e?.response?.data?.message || "Please try again.");
     } finally {
@@ -765,13 +771,29 @@ const AdminAttendanceReportScreen = ({ navigation }) => {
     return renderWeekTabs();
   };
 
-  const renderSummaryCard = (label, value, color, background) => {
+  const handleStatusCardPress = (key) => {
+    setStatusFilter((prev) => (key === "all" || prev === key ? "all" : key));
+  };
+
+  const renderSummaryCard = (filterKey, label, value, color, background) => {
+    const active = statusFilter === filterKey;
     return (
-      <View style={styles.summaryCard}>
+      <TouchableOpacity
+        activeOpacity={0.78}
+        onPress={() => handleStatusCardPress(filterKey)}
+        style={[
+          styles.summaryCard,
+          active && {
+            borderColor: color,
+            borderWidth: 1.8,
+            backgroundColor: background,
+          },
+        ]}
+      >
         <View
           style={[
             styles.summaryIcon,
-            { backgroundColor: background },
+            { backgroundColor: active ? "#FFFFFF" : background },
           ]}
         >
           <View
@@ -782,10 +804,12 @@ const AdminAttendanceReportScreen = ({ navigation }) => {
           />
         </View>
 
-        <Text style={styles.summaryValue}>{value}</Text>
+        <Text style={[styles.summaryValue, active && { color }]}>{value}</Text>
 
-        <Text style={styles.summaryLabel}>{label}</Text>
-      </View>
+        <Text style={[styles.summaryLabel, active && { color, fontFamily: fonts.bold }]}>
+          {label}
+        </Text>
+      </TouchableOpacity>
     );
   };
 
@@ -793,6 +817,7 @@ const AdminAttendanceReportScreen = ({ navigation }) => {
     return (
       <View style={styles.summaryContainer}>
         {renderSummaryCard(
+          "all",
           "Total",
           summary.total,
           COLORS.primary,
@@ -800,6 +825,7 @@ const AdminAttendanceReportScreen = ({ navigation }) => {
         )}
 
         {renderSummaryCard(
+          "present",
           "Present",
           summary.present,
           COLORS.green,
@@ -807,6 +833,7 @@ const AdminAttendanceReportScreen = ({ navigation }) => {
         )}
 
         {renderSummaryCard(
+          "absent",
           "Absent",
           summary.absent,
           COLORS.red,
@@ -814,6 +841,7 @@ const AdminAttendanceReportScreen = ({ navigation }) => {
         )}
 
         {renderSummaryCard(
+          "pending",
           "Pending",
           summary.pending,
           COLORS.orange,

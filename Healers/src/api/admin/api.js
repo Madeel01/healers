@@ -76,16 +76,21 @@ export const createChildCustomAppointment = async (childId, body) => {
   return res.data;
 };
 
-export const deleteChildCustomAppointment = async (childId, appointmentId) => {
-  const res = await apiClient.delete(`/admin/children/${childId}/custom-appointments/${appointmentId}`);
+export const deleteChildCustomAppointment = async (childId, appointmentId, scope) => {
+  const res = await apiClient.delete(`/admin/children/${childId}/custom-appointments/${appointmentId}`, {
+    params: scope ? { scope } : undefined,
+  });
   return res.data;
 };
 export const bulkDeleteAppointments = async (items) => {
   const res = await apiClient.post("/admin/schedule/bulk-delete", { items });
   return res.data;
 };
-export const cancelChildCustomAppointment = async (childId, appointmentId) => {
-  const res = await apiClient.post(`/admin/children/${childId}/custom/${appointmentId}/cancel`);
+export const cancelChildCustomAppointment = async (childId, appointmentId, scope) => {
+  const res = await apiClient.post(
+    `/admin/children/${childId}/custom/${appointmentId}/cancel`,
+    scope ? { scope } : undefined
+  );
   return res.data;
 };
 export const postponeChildCustomAppointment = async (childId, appointmentId, body) => {
@@ -136,6 +141,37 @@ export const getProgramTherapistChildrenApi = async ({
     `/admin/program/therapists/${therapistId}/children`,
     { params: { page, limit, search } },
   );
+  return response.data;
+};
+
+export const getPendingProgramsApi = async (paramsOrStatus = "pending") => {
+  const params =
+    typeof paramsOrStatus === "string"
+      ? { status: paramsOrStatus }
+      : {
+          status: paramsOrStatus?.status || "pending",
+          page: paramsOrStatus?.page || 1,
+          limit: paramsOrStatus?.limit || 10,
+          search: paramsOrStatus?.search || "",
+        };
+  const response = await apiClient.get("/admin/program/pending", { params });
+  return response.data;
+};
+
+export const getPendingProgramsCountApi = async () => {
+  const response = await apiClient.get("/admin/program/pending-count");
+  return response.data;
+};
+
+export const approveProgramRequestApi = async (programId) => {
+  const response = await apiClient.patch(`/admin/program/${programId}/approve`);
+  return response.data;
+};
+
+export const rejectProgramRequestApi = async (programId, reason) => {
+  const response = await apiClient.patch(`/admin/program/${programId}/reject`, {
+    reason,
+  });
   return response.data;
 };
 
@@ -501,9 +537,10 @@ export const saveSettings = async (payload) => {
   return res.data;
 };
 
-export const sendFeedbackReminder = async (appointmentId) => {
+export const sendFeedbackReminder = async (appointmentId, childId) => {
   const response = await apiClient.post("/admin/feedback/send-reminder", {
     appointmentId,
+    ...(childId ? { childId } : {}),
   });
   return response.data;
 };

@@ -20,6 +20,24 @@ const appointmentChildSchema = new mongoose.Schema(
       enum: ["Complete", "Absent", "Pending"],
       default: "Pending",
     },
+
+    feeType: {
+      type: String,
+      enum: ["per-session", "per-month", null],
+      default: null,
+    },
+
+    fee: {
+      type: Number,
+      min: [0, "Fee cannot be negative."],
+      default: null,
+    },
+
+    packageId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "Package",
+      default: null,
+    },
   },
   { _id: true },
 );
@@ -208,6 +226,7 @@ schedulingSchema.pre("validate", function () {
 schedulingSchema.index({ "appointments.batchId": 1 });
 schedulingSchema.index({ "appointments.batchAssignmentId": 1 });
 schedulingSchema.index({ "appointments.children.childId": 1 });
+schedulingSchema.index({ "appointments.children.packageId": 1 });
 schedulingSchema.index({ "appointments._id": 1 });
 
 module.exports = mongoose.model("Scheduling", schedulingSchema);

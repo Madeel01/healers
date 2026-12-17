@@ -34,6 +34,7 @@ import {
   getInvoiceDashboardSummaryApi,
   Overview,
 } from '../../api/admin/api';
+import { getMyPermissionsApi } from '../../api/authApi';
 import { UnreadSummary } from '../../api/child/api';
 import { AuthContext } from '../../context/AuthContext';
 import {
@@ -175,7 +176,7 @@ export default function AdminDashboard() {
   const [reportsExpanded, setReportsExpanded] = useState(false);
   const userName = user?.fullName || user?.name || "";
   const profileImage = user?.profileImage || "";
-  const userId = user?.id || user?._id;
+  const userId = user?.id || user?._id || user?.userId;
   const role = user?.role;
   const isFocused = useIsFocused();
 
@@ -241,18 +242,13 @@ export default function AdminDashboard() {
     unreadAlertShown.current = true;
     Alert.alert("Error", message);
   };
-  useEffect(() => {
-    if (!isFocused || !userId) return;
-    unreadAlertShown.current = false;
-    refreshDashboard();
-    const interval = setInterval(refreshDashboard, 5000);
-    return () => clearInterval(interval);
-  }, [isFocused, userId, canSeeMessages]);
+
   useEffect(() => {
     if (!canSeeMessages) {
       setUnreadData({ hasUnread: false, totalUnreadCount: 0, latestUnreadMessage: null });
     }
   }, [canSeeMessages]);
+
   const loadFinance = useCallback(async () => {
     try {
       setFinanceError("");
@@ -295,10 +291,10 @@ export default function AdminDashboard() {
     : "MSG";
   const unreadCount = Number(unreadData.totalUnreadCount) || 0;
   const refreshPermissions = async () => {
-    if (role !== "Manager") return;
+    if (String(role || "").toLowerCase() !== "manager") return;
     try {
       const res = await getMyPermissionsApi();
-      const fresh = res.permissions || [];
+      const fresh = res?.permissions || [];
       const old = user?.permissions || [];
       if (JSON.stringify([...old].sort()) !== JSON.stringify([...fresh].sort())) {
         await updateUser({ ...user, permissions: fresh });
@@ -319,10 +315,10 @@ export default function AdminDashboard() {
     setRefreshing(false);
   };
 
-  // counts + unread: poll every 5s while the screen is focused
+  // counts + unread: poll every 5s while the screen is focused (single clean interval)
   useEffect(() => {
-    if (!isFocused || !userId) return;
-
+    if (!isFocused) return;
+    unreadAlertShown.current = false;
     refreshDashboard();
 
     const interval = setInterval(() => {
@@ -330,7 +326,7 @@ export default function AdminDashboard() {
     }, 5000);
 
     return () => clearInterval(interval);
-  }, [isFocused, userId]);
+  }, [isFocused, userId, canSeeMessages]);
 
   // finance runs a heavy aggregation, so load on focus only (no polling)
   useEffect(() => {

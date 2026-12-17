@@ -34,6 +34,11 @@ const programSchema = new mongoose.Schema(
       ref: "User",
       required: true,
     },
+    serviceId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "Service",
+      default: null,
+    },
     programName: {
       type: String,
       required: true,
@@ -52,8 +57,47 @@ const programSchema = new mongoose.Schema(
       default: "",
     },
     programGoals: [goalSchema],
+    approvalStatus: {
+      type: String,
+      enum: ["approved", "pending", "rejected"],
+      default: "approved",
+      index: true,
+    },
+    createdBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+      default: null,
+    },
+    createdByRole: {
+      type: String,
+      enum: ["Admin", "Manager", "Therapist"],
+      default: "Admin",
+    },
+    rejectionReason: {
+      type: String,
+      default: "",
+      trim: true,
+    },
+    reviewedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+      default: null,
+    },
+    reviewedAt: {
+      type: Date,
+      default: null,
+    },
+    resubmittedCount: {
+      type: Number,
+      default: 0,
+      min: 0,
+    },
   },
   { timestamps: true }
 );
+
+programSchema.index({ approvalStatus: 1, createdAt: -1 });
+programSchema.index({ therapistId: 1, approvalStatus: 1, updatedAt: -1 });
+programSchema.index({ userId: 1, therapistId: 1, approvalStatus: 1 });
 
 module.exports = mongoose.model("Program", programSchema);

@@ -415,7 +415,9 @@ export default function ChildInvoicesScreen({ navigation }) {
         data={invoices}
         keyExtractor={(item) => String(item._id)}
         renderItem={renderInvoice}
-        ListHeaderComponent={renderHeader}
+        ListHeaderComponent={renderHeader()}
+        keyboardShouldPersistTaps="handled"
+        keyboardDismissMode="none"
         ListEmptyComponent={
           <View style={styles.empty}>
             {loading

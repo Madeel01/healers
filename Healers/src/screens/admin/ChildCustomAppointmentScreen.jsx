@@ -47,20 +47,42 @@ const prettyFull = (k) => {
 };
 
 export default function ChildCustomAppointmentScreen({ navigation, route }) {
-  const { childId, childName, therapistIdByScreen } = route.params;
+  const {
+    childId: initialChildId,
+    childName: initialChildName,
+    selectedChildren: initialSelectedChildren,
+    therapistIdByScreen,
+  } = route.params || {};
   const insets = useSafeAreaInsets();
-  const [selectingTherapist, setSelectingTherapist] = useState(false);
   const { width } = useWindowDimensions();
   const isSmallDevice = width < 380;
   const [autoSelectTherapist, setAutoSelectTherapist] =
     useState(!!therapistIdByScreen);
 
   const [selectedTherapist, setSelectedTherapist] = useState(null);
+  const [changingTherapist, setChangingTherapist] = useState(false);
   const [search, setSearch] = useState("");
   const [therapists, setTherapists] = useState([]);
   const [loadingList, setLoadingList] = useState(true);
 
   const [therapistId, setTherapistId] = useState(therapistIdByScreen ?? null);
+  const [selectedChildren, setSelectedChildren] = useState(() => {
+    if (Array.isArray(initialSelectedChildren) && initialSelectedChildren.length) {
+      return initialSelectedChildren.map((c) => ({
+        id: String(c.id || c._id),
+        fullName: c.fullName || c.name || "Child",
+      }));
+    }
+    if (initialChildId) {
+      return [{ id: String(initialChildId), fullName: initialChildName || "Child" }];
+    }
+    return [];
+  });
+  const [childPickerOpen, setChildPickerOpen] = useState(false);
+  const [childSearch, setChildSearch] = useState("");
+  const [childOptions, setChildOptions] = useState([]);
+  const [loadingChildren, setLoadingChildren] = useState(false);
+
   const [minutes, setMinutes] = useState(60);
   const [services, setServices] = useState([]);
 
@@ -69,17 +91,34 @@ export default function ChildCustomAppointmentScreen({ navigation, route }) {
   const [showConflicts, setShowConflicts] = useState(false);
   const [busy, setBusy] = useState(false);
 
-  const [feeType, setFeeType] = useState(null);
-  const [feeInfo, setFeeInfo] = useState(null);
-  const [pickedPackage, setPickedPackage] = useState(null);
-  const [packagePickerOpen, setPackagePickerOpen] = useState(false);
-
-  const [preparedInvoice, setPreparedInvoice] = useState(null);
-  const [editedPrice, setEditedPrice] = useState("");
-  const [editingPrice, setEditingPrice] = useState(false);
+  // Per-child billing maps (keyed by childId string)
+  const [multiBillingMode, setMultiBillingMode] = useState("all-per-month"); // "all-per-session" | "all-per-month" | "custom"
+  const [feeInfoByChild, setFeeInfoByChild] = useState({});
+  const [billingByChild, setBillingByChild] = useState({});
+  const [packagePickerChildId, setPackagePickerChildId] = useState(null);
 
   const [slotGap, setSlotGap] = useState(60);
   const [allowPast, setAllowPast] = useState(false);
+
+  const selectedChildIds = useMemo(
+    () => selectedChildren.map((c) => String(c.id)),
+    [selectedChildren],
+  );
+  const selectedChildIdsKey = selectedChildIds.join(",");
+  const primaryChildId = selectedChildIds[0] || null;
+  const headerChildrenLabel = useMemo(() => {
+    if (!selectedChildren.length) return "";
+    if (selectedChildren.length === 1) return selectedChildren[0].fullName;
+    return `${selectedChildren[0].fullName} +${selectedChildren.length - 1} more`;
+  }, [selectedChildren]);
+
+  const updateChildBilling = useCallback((cid, patch) => {
+    const key = String(cid);
+    setBillingByChild((prev) => ({
+      ...prev,
+      [key]: { ...(prev[key] || {}), ...patch },
+    }));
+  }, []);
 
   useEffect(() => {
     let alive = true;
@@ -98,6 +137,30 @@ export default function ChildCustomAppointmentScreen({ navigation, route }) {
     () => new Map(services.map((s) => [s.id, s])),
     [services],
   );
+
+  const therapistSupportsMulti = useCallback(
+    (t) => {
+      if (!t) return false;
+      if (t.allowMultipleChildren === true) return true;
+      const specs = [].concat(t.speciality ?? t.specialities ?? t.services ?? []);
+      return specs.some((sid) => serviceMap.get(String(sid))?.allowMultipleChildren === true);
+    },
+    [serviceMap],
+  );
+
+  const isMultiAllowed = useMemo(
+    () => therapistSupportsMulti(selectedTherapist),
+    [selectedTherapist, therapistSupportsMulti],
+  );
+
+  // If switching to a single-child therapist while >1 children are selected, trim cleanly to 1
+  useEffect(() => {
+    if (selectedTherapist && !isMultiAllowed && selectedChildren.length > 1) {
+      setSelectedChildren((prev) => prev.slice(0, 1));
+      setPlan(null);
+      setReview(null);
+    }
+  }, [selectedTherapist, isMultiAllowed, selectedChildren.length]);
 
   useEffect(() => {
     let alive = true;
@@ -123,6 +186,7 @@ export default function ChildCustomAppointmentScreen({ navigation, route }) {
       clearTimeout(t);
     };
   }, [search, autoSelectTherapist]);
+
   useEffect(() => {
     if (!therapistIdByScreen || !therapists.length) return;
 
@@ -136,6 +200,57 @@ export default function ChildCustomAppointmentScreen({ navigation, route }) {
     }
   }, [therapistIdByScreen, therapists]);
 
+  // Search children when picker modal is open
+  useEffect(() => {
+    if (!childPickerOpen) return undefined;
+    let alive = true;
+    setLoadingChildren(true);
+    const t = setTimeout(async () => {
+      try {
+        const res = await getUsersByRole({
+          role: "Child",
+          search: childSearch.trim(),
+        });
+        if (alive) setChildOptions(res?.data || []);
+      } catch (e) {
+        if (alive) setChildOptions([]);
+      } finally {
+        if (alive) setLoadingChildren(false);
+      }
+    }, 250);
+    return () => {
+      alive = false;
+      clearTimeout(t);
+    };
+  }, [childPickerOpen, childSearch]);
+
+  const toggleChildOption = (c) => {
+    const cid = String(c._id || c.id);
+    const name = c.fullName || c.name || "Child";
+    if (!isMultiAllowed) {
+      setSelectedChildren([{ id: cid, fullName: name }]);
+      setPlan(null);
+      setReview(null);
+      setChildPickerOpen(false);
+      return;
+    }
+    setSelectedChildren((prev) => {
+      const exists = prev.some((x) => String(x.id) === cid);
+      const next = exists
+        ? prev.filter((x) => String(x.id) !== cid)
+        : [...prev, { id: cid, fullName: name }];
+      return next;
+    });
+    setPlan(null);
+    setReview(null);
+  };
+
+  const removeSelectedChild = (cid) => {
+    setSelectedChildren((prev) => prev.filter((x) => String(x.id) !== String(cid)));
+    setPlan(null);
+    setReview(null);
+  };
+
   // any change in the selection invalidates the last review
   const handlePlan = useCallback((p) => {
     setPlan(p);
@@ -144,9 +259,13 @@ export default function ChildCustomAppointmentScreen({ navigation, route }) {
 
   const pickTherapist = (t) => {
     const id = t._id || t.id;
-    if (id === therapistId) return;
+    setChangingTherapist(false);
+    if (String(id) === String(therapistId)) return;
     setSelectedTherapist(t);
     setTherapistId(id);
+    setSelectedChildren([]);
+    setFeeInfoByChild({});
+    setBillingByChild({});
     setPlan(null);
     setReview(null);
   };
@@ -166,24 +285,45 @@ export default function ChildCustomAppointmentScreen({ navigation, route }) {
     setReview(null);
   };
   const changeTherapist = () => {
-    setSelectedTherapist(null);
-    setTherapistId(null);
+    setChangingTherapist(true);
     setAutoSelectTherapist(false);
-    setPlan(null);
-    setReview(null);
+
     setSearch("");
   };
+
+  // Pin already-selected therapist at top of therapist list when changing
+  const displayedTherapists = useMemo(() => {
+    if (!selectedTherapist) return therapists;
+    const selId = String(selectedTherapist._id || selectedTherapist.id);
+    const term = search.trim().toLowerCase();
+    const selName = String(selectedTherapist.fullName || selectedTherapist.name || "").toLowerCase();
+    const matchesSearch = !term || selName.includes(term);
+    const rest = therapists.filter((t) => String(t._id || t.id) !== selId);
+    return matchesSearch ? [selectedTherapist, ...rest] : rest;
+  }, [therapists, selectedTherapist, search]);
+
+  // Pin already-selected children at top of child picker modal
+  const displayedChildOptions = useMemo(() => {
+    const term = childSearch.trim().toLowerCase();
+    const pinned = selectedChildren
+      .filter((c) => !term || String(c.fullName || "").toLowerCase().includes(term))
+      .map((c) => ({ _id: c.id, id: c.id, fullName: c.fullName }));
+    const pinnedIds = new Set(pinned.map((c) => String(c.id)));
+    const rest = childOptions.filter((c) => !pinnedIds.has(String(c._id || c.id)));
+    return [...pinned, ...rest];
+  }, [selectedChildren, childOptions, childSearch]);
 
   const sessions = plan?.sessions || [];
   const conflicts = review?.conflicts || [];
   const freeCount = review ? review.total - conflicts.length : 0;
 
   const startReview = async () => {
-    if (!therapistId || !sessions.length || busy) return;
+    if (!therapistId || !primaryChildId || !sessions.length || busy) return;
     setBusy(true);
     try {
-      const res = await previewChildCustomSchedule(childId, {
+      const res = await previewChildCustomSchedule(primaryChildId, {
         therapistId,
+        childIds: selectedChildIds,
         sessionMinutes: minutes,
         sessions,
         allowPast,
@@ -211,36 +351,363 @@ export default function ChildCustomAppointmentScreen({ navigation, route }) {
       .sort()[0];
     return earliest ? earliest.slice(0, 7) : null;
   }, [sessions]);
+
+  // Fetch fee info for every selected child in parallel
   useEffect(() => {
-    if (!therapistId) {
-      setFeeInfo(null);
-      return;
+    if (!therapistId || !selectedChildIds.length) {
+      setFeeInfoByChild({});
+      return undefined;
     }
-    // console.log(childId,"therapistId",therapistId,firstSessionMonth);
     let alive = true;
-    getSessionFeeInfo(childId, therapistId, firstSessionMonth)
-      .then((res) => {
-        if (alive && res?.success) setFeeInfo(res.data);
-      })
-      .catch(() => {});
-    
+    Promise.all(
+      selectedChildIds.map((cid) =>
+        getSessionFeeInfo(cid, therapistId, firstSessionMonth)
+          .then((res) => (res?.success ? [cid, res.data] : null))
+          .catch(() => null),
+      ),
+    ).then((entries) => {
+      if (!alive) return;
+      const next = {};
+      for (const pair of entries) {
+        if (pair) next[pair[0]] = pair[1];
+      }
+      setFeeInfoByChild(next);
+      setBillingByChild((prev) => {
+        const updated = { ...prev };
+        for (const [cid, info] of Object.entries(next)) {
+          const cur = updated[cid] || {};
+          if (cur.editedPrice === undefined && info?.package?.discountedPrice != null) {
+            updated[cid] = {
+              ...cur,
+              editedPrice: String(info.package.discountedPrice),
+            };
+          }
+        }
+        return updated;
+      });
+    });
     return () => {
       alive = false;
     };
-  }, [childId, therapistId, firstSessionMonth]);
-  const perSessionFee = useMemo(() => {
-    if (!feeInfo) return null;
-    const mine = feeInfo.therapistFees?.[String(minutes)];
-    if (mine !== null && mine !== undefined) return mine;
-    const system = Number(feeInfo.systemFees?.[String(minutes)]);
-    return system > 0 ? system : null;
-  }, [feeInfo, minutes]);
+  }, [selectedChildIdsKey, therapistId, firstSessionMonth]);
 
-  const activePackage = pickedPackage || feeInfo?.package || null;
+  const isSingleDay = plan?.mode === "single";
+
+  // Receive prepared monthly invoice (single or multi-child map) back from CreateNewInvoice
+  useEffect(() => {
+    const draft = route.params?.preparedMonthlyInvoice;
+    if (draft) {
+      const targetCid = String(draft.childId || primaryChildId || "");
+      if (targetCid) {
+        updateChildBilling(targetCid, {
+          feeType: "per-month",
+          ...(draft.selectedPackage ? { pickedPackage: draft.selectedPackage } : {}),
+          preparedInvoice: draft,
+        });
+      }
+      navigation.setParams({ preparedMonthlyInvoice: undefined });
+    }
+  }, [route.params?.preparedMonthlyInvoice, primaryChildId, navigation, updateChildBilling]);
+
+  useEffect(() => {
+    const draftsMap = route.params?.preparedMonthlyInvoicesMap;
+    if (draftsMap && typeof draftsMap === "object") {
+      setBillingByChild((prev) => {
+        const next = { ...prev };
+        for (const [cid, draft] of Object.entries(draftsMap)) {
+          if (!draft) continue;
+          next[String(cid)] = {
+            ...(next[String(cid)] || {}),
+            feeType: "per-month",
+            ...(draft.selectedPackage ? { pickedPackage: draft.selectedPackage } : {}),
+            preparedInvoice: draft,
+          };
+        }
+        return next;
+      });
+      navigation.setParams({ preparedMonthlyInvoicesMap: undefined });
+    }
+  }, [route.params?.preparedMonthlyInvoicesMap, navigation]);
+
+  // Reset prepared invoices when therapist or month changes
+  useEffect(() => {
+    setBillingByChild((prev) => {
+      const next = {};
+      for (const [k, v] of Object.entries(prev)) {
+        next[k] = { ...v, preparedInvoice: null };
+      }
+      return next;
+    });
+  }, [therapistId, firstSessionMonth]);
+
+  // Apply bulk billing mode when multiple children are selected
+  const applyMultiBillingMode = useCallback(
+    (mode) => {
+      setMultiBillingMode(mode);
+      if (mode === "custom") return;
+      setBillingByChild((prev) => {
+        const next = { ...prev };
+        for (const cid of selectedChildIds) {
+          const info = feeInfoByChild[cid];
+          const cur = next[cid] || {};
+          if (mode === "all-per-session") {
+            next[cid] = { ...cur, feeType: "per-session", preparedInvoice: null };
+          } else if (mode === "all-per-month") {
+            if (info?.hasFirstMonthInvoice) {
+              next[cid] = { ...cur, feeType: null, preparedInvoice: null };
+            } else {
+              next[cid] = { ...cur, feeType: "per-month" };
+            }
+          }
+        }
+        return next;
+      });
+    },
+    [selectedChildIds, feeInfoByChild],
+  );
+
+  // Sync bulk billing mode on Single Day or when children/feeInfo update
+  useEffect(() => {
+    if (!selectedChildIds.length) return;
+    if (selectedChildIds.length > 1) {
+      if (isSingleDay && multiBillingMode !== "all-per-session") {
+        setMultiBillingMode("all-per-session");
+      }
+      if (isSingleDay || multiBillingMode === "all-per-session") {
+        setBillingByChild((prev) => {
+          let changed = false;
+          const next = { ...prev };
+          for (const cid of selectedChildIds) {
+            if ((next[cid] || {}).feeType !== "per-session") {
+              next[cid] = { ...(next[cid] || {}), feeType: "per-session", preparedInvoice: null };
+              changed = true;
+            }
+          }
+          return changed ? next : prev;
+        });
+        return;
+      }
+      if (multiBillingMode === "all-per-month") {
+        setBillingByChild((prev) => {
+          let changed = false;
+          const next = { ...prev };
+          for (const cid of selectedChildIds) {
+            const info = feeInfoByChild[cid];
+            const cur = next[cid] || {};
+            const desired = info?.hasFirstMonthInvoice ? null : "per-month";
+            if (cur.feeType !== desired) {
+              next[cid] = {
+                ...cur,
+                feeType: desired,
+                ...(desired === null ? { preparedInvoice: null } : {}),
+              };
+              changed = true;
+            }
+          }
+          return changed ? next : prev;
+        });
+        return;
+      }
+    }
+
+    setBillingByChild((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const cid of selectedChildIds) {
+        const info = feeInfoByChild[cid];
+        const cur = next[cid] || {};
+        if (isSingleDay) {
+          if (cur.feeType !== "per-session") {
+            next[cid] = { ...cur, feeType: "per-session", preparedInvoice: null };
+            changed = true;
+          }
+        } else if (info?.hasFirstMonthInvoice && cur.feeType === "per-month") {
+          next[cid] = { ...cur, feeType: null, preparedInvoice: null };
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [isSingleDay, selectedChildIdsKey, feeInfoByChild, multiBillingMode]);
+
+  const getChildBillingView = useCallback(
+    (cid) => {
+      const info = feeInfoByChild[cid] || null;
+      const b = billingByChild[cid] || {};
+      const feeType = b.feeType ?? null;
+      const pickedPackage = b.pickedPackage ?? null;
+      const preparedInvoice = b.preparedInvoice ?? null;
+      const editedPrice = b.editedPrice ?? "";
+      const editingPrice = Boolean(b.editingPrice);
+
+      const perSessionFee = (() => {
+        if (!info) return null;
+        const mine = info.therapistFees?.[String(minutes)];
+        if (mine !== null && mine !== undefined) return mine;
+        const system = Number(info.systemFees?.[String(minutes)]);
+        return system > 0 ? system : null;
+      })();
+
+      const activePackage = pickedPackage || info?.package || null;
+      const hasFirstMonthInvoice = Boolean(info?.hasFirstMonthInvoice);
+      const canChangePackage = true; // matches unlocked package change policy
+      const visibleFeeOptions = isSingleDay
+        ? [{ key: "per-session", text: "Per Session" }]
+        : hasFirstMonthInvoice
+          ? [{ key: "per-session", text: "Per Session" }]
+          : [
+              { key: "per-month", text: "Per Month" },
+              { key: "per-session", text: "Per Session" },
+            ];
+      const isFeeCompulsory = isSingleDay ? true : !hasFirstMonthInvoice;
+
+      let activeDiscount = 0;
+      if (activePackage) {
+        const pkgPrice = Number(activePackage.price || 0);
+        if (editedPrice !== "") {
+          const d = Number(editedPrice);
+          activeDiscount = Number.isFinite(d) && d > 0 ? Math.min(d, pkgPrice) : 0;
+        } else if (!pickedPackage && info?.package?.discountedPrice != null) {
+          const d = Number(info.package.discountedPrice);
+          activeDiscount = Number.isFinite(d) && d > 0 ? Math.min(d, pkgPrice) : 0;
+        }
+      }
+      const effectiveMonthlyPrice = activePackage
+        ? Math.max(Number(activePackage.price || 0) - activeDiscount, 0)
+        : 0;
+
+      let ready = false;
+      if (sessions.length > 0) {
+        if (!feeType) ready = !isFeeCompulsory;
+        else if (feeType === "per-session") ready = perSessionFee !== null;
+        else if (feeType === "per-month") {
+          const isCustomDraft = Boolean(preparedInvoice?.payload?.isCustomPrice);
+          ready = Boolean(preparedInvoice) && (Boolean(activePackage) || isCustomDraft);
+        }
+      }
+
+      return {
+        info,
+        feeType,
+        pickedPackage,
+        preparedInvoice,
+        editedPrice,
+        editingPrice,
+        perSessionFee,
+        activePackage,
+        hasFirstMonthInvoice,
+        canChangePackage,
+        visibleFeeOptions,
+        isFeeCompulsory,
+        activeDiscount,
+        effectiveMonthlyPrice,
+        ready,
+      };
+    },
+    [feeInfoByChild, billingByChild, minutes, isSingleDay, sessions.length],
+  );
+
+  const feeReady = useMemo(() => {
+    if (!sessions.length || !selectedChildIds.length) return false;
+    return selectedChildIds.every((cid) => getChildBillingView(cid).ready);
+  }, [sessions.length, selectedChildIds, getChildBillingView]);
+
+  const chooseFeeTypeForChild = (cid, type) => {
+    const view = getChildBillingView(cid);
+    if (view.feeType === type && !view.isFeeCompulsory) {
+      updateChildBilling(cid, { feeType: null, preparedInvoice: null });
+      return;
+    }
+    updateChildBilling(cid, { feeType: type, preparedInvoice: null });
+    if (type === "per-session" && view.info && view.perSessionFee === null) {
+      Alert.alert(
+        "System fee missing",
+        `No fee is set for ${minutes} minute sessions. Please add the system session fee in Settings first.`,
+      );
+    }
+  };
+
+  const openCreateMonthlyInvoiceForChild = (childObj) => {
+    const cid = String(childObj.id);
+    const view = getChildBillingView(cid);
+    if (!firstSessionMonth) {
+      return Alert.alert("Select Sessions", "Please select schedule sessions first.");
+    }
+    if (
+      view.activePackage &&
+      view.editedPrice !== "" &&
+      Number(view.editedPrice) >= Number(view.activePackage.price || 0)
+    ) {
+      return Alert.alert(
+        "Invalid Discount",
+        `Discount must be less than the package rate (Rs ${Number(view.activePackage.price || 0).toLocaleString()}).`,
+      );
+    }
+    navigation.navigate("CreateNewInvoice", {
+      fromSchedule: true,
+      billingMonth: firstSessionMonth,
+      existingDraft: view.preparedInvoice,
+      scheduleChild: {
+        _id: cid,
+        fullName: view.info?.child?.fullName || childObj.fullName,
+        fatherName: view.info?.child?.fatherName || "",
+        address: view.info?.child?.address || "",
+        package: view.activePackage
+          ? {
+              _id: view.activePackage._id,
+              name: view.activePackage.name,
+              price: view.activePackage.price,
+              type: "per-month",
+            }
+          : null,
+        discountedPrice: view.activeDiscount > 0 ? view.activeDiscount : null,
+      },
+    });
+  };
+
+  const openCreateBatchMonthlyInvoices = () => {
+    if (!firstSessionMonth) {
+      return Alert.alert("Select Sessions", "Please select schedule sessions first.");
+    }
+    const eligible = selectedChildren.filter((c) => !getChildBillingView(c.id).hasFirstMonthInvoice);
+    if (!eligible.length) {
+      return Alert.alert("Already Invoiced", `All selected children already have monthly invoices for ${firstSessionMonth}.`);
+    }
+    const existingDrafts = {};
+    const scheduleChildren = eligible.map((childObj) => {
+      const cid = String(childObj.id);
+      const view = getChildBillingView(cid);
+      if (view.preparedInvoice) existingDrafts[cid] = view.preparedInvoice;
+      return {
+        _id: cid,
+        fullName: view.info?.child?.fullName || childObj.fullName,
+        fatherName: view.info?.child?.fatherName || "",
+        address: view.info?.child?.address || "",
+        package: view.activePackage
+          ? {
+              _id: view.activePackage._id,
+              name: view.activePackage.name,
+              price: view.activePackage.price,
+              type: "per-month",
+            }
+          : null,
+        discountedPrice: view.activeDiscount > 0 ? view.activeDiscount : null,
+      };
+    });
+
+    navigation.navigate("CreateNewInvoice", {
+      fromSchedule: true,
+      multiChildSchedule: true,
+      billingMonth: firstSessionMonth,
+      existingDrafts,
+      scheduleChildren,
+    });
+  };
 
   const renderSpecChips = (t) => {
     const specs = [].concat(t.speciality ?? t.specialities ?? t.services ?? []);
-    if (services.length === 0 || specs.length === 0) return null;
+    const multi = therapistSupportsMulti(t);
+    if (services.length === 0 && !multi) return null;
     return (
       <View style={styles.chipWrap}>
         {specs.map((sid) => {
@@ -257,175 +724,49 @@ export default function ChildCustomAppointmentScreen({ navigation, route }) {
             </View>
           );
         })}
+        {multi && (
+          <View style={[styles.chip, { backgroundColor: "#E0F2FE" }]}>
+            <Text style={[styles.chipText, { color: "#0369A1" }]}>
+              Multi-Child
+            </Text>
+          </View>
+        )}
       </View>
     );
   };
-  
 
-  const isSingleDay = plan?.mode === "single";
-  
-  
-  useEffect(() => {
-    if (route.params?.preparedMonthlyInvoice) {
-      setPreparedInvoice(route.params.preparedMonthlyInvoice);
-      navigation.setParams({ preparedMonthlyInvoice: undefined });
-    }
-  }, [route.params?.preparedMonthlyInvoice, navigation]);
-
-  useEffect(() => {
-    if (feeInfo?.package) {
-      setEditedPrice(
-        feeInfo.package.discountedPrice != null
-          ? String(feeInfo.package.discountedPrice)
-          : "",
-      );
-    }
-  }, [feeInfo?.package]);
-
-  const hasFirstMonthInvoice = Boolean(feeInfo?.hasFirstMonthInvoice);
-  const canChangePackage = feeInfo?.canChangePackage !== false;
-
-  const visibleFeeOptions = useMemo(() => {
-    if (isSingleDay) return [{ key: "per-session", text: "Per Session" }];
-    if (hasFirstMonthInvoice)
-      return [{ key: "per-session", text: "Per Session" }];
-    return [
-      { key: "per-month", text: "Per Month" },
-      { key: "per-session", text: "Per Session" },
-    ];
-  }, [isSingleDay, hasFirstMonthInvoice]);
-
-  const isFeeCompulsory = isSingleDay ? true : !hasFirstMonthInvoice;
-
-  useEffect(() => {
-    if (isSingleDay) {
-      if (feeType !== "per-session") {
-        setFeeType("per-session");
-        setPreparedInvoice(null);
-      }
-      return;
-    }
-    if (feeType && !visibleFeeOptions.some((o) => o.key === feeType)) {
-      setFeeType(null);
-      setPreparedInvoice(null);
-    }
-  }, [isSingleDay, visibleFeeOptions, feeType]);
-
-  useEffect(() => {
-    setPreparedInvoice(null);
-  }, [therapistId, activePackage?._id, editedPrice, firstSessionMonth]);
-
-  const activeDiscount = useMemo(() => {
-    if (!activePackage) return 0;
-    const pkgPrice = Number(activePackage.price || 0);
-    if (!canChangePackage) {
-      const d = editedPrice === "" ? 0 : Number(editedPrice);
-      return Number.isFinite(d) && d > 0 ? Math.min(d, pkgPrice) : 0;
-    }
-    if (!pickedPackage && feeInfo?.package?.discountedPrice != null) {
-      const d = Number(feeInfo.package.discountedPrice);
-      return Number.isFinite(d) && d > 0 ? Math.min(d, pkgPrice) : 0;
-    }
-    return 0;
-  }, [
-    activePackage,
-    canChangePackage,
-    editedPrice,
-    pickedPackage,
-    feeInfo?.package,
-  ]);
-
-  const effectiveMonthlyPrice = useMemo(() => {
-    if (!activePackage) return 0;
-    return Math.max(Number(activePackage.price || 0) - activeDiscount, 0);
-  }, [activePackage, activeDiscount]);
-  const feeReady = useMemo(() => {
-    if (!sessions.length) return false;
-    if (!feeType) return !isFeeCompulsory; // only allowed when Multi-Day + hasFirstMonthInvoice
-    if (feeType === "per-session") return perSessionFee !== null;
-    if (feeType === "per-month") {
-      // Rule 4: must generate monthly invoice first before saving
-      return Boolean(activePackage) && Boolean(preparedInvoice);
-    }
-    return false;
-  }, [
-    sessions.length,
-    feeType,
-    isFeeCompulsory,
-    perSessionFee,
-    activePackage,
-    preparedInvoice,
-  ]);
-  const chooseFeeType = (type) => {
-    // Allow unselecting ONLY when optional (Multi-Day + already has firstSessionMonth invoice)
-    if (feeType === type && !isFeeCompulsory) {
-      setFeeType(null);
-      setPreparedInvoice(null);
-      return;
-    }
-    setFeeType(type);
-    setPreparedInvoice(null);
-    if (type === "per-session" && feeInfo && perSessionFee === null) {
-      Alert.alert(
-        "System fee missing",
-        `No fee is set for ${minutes} minute sessions. Please add the system session fee in Settings first.`,
-      );
-    }
-  };
-    const openCreateMonthlyInvoice = () => {
-    if (!activePackage) {
-      return Alert.alert("Select Package", "Please select a monthly package first.");
-    }
-    if (!firstSessionMonth) {
-      return Alert.alert("Select Sessions", "Please select schedule sessions first.");
-    }
-    if (!canChangePackage && editedPrice !== "" && Number(editedPrice) >= Number(activePackage.price || 0)) {
-      return Alert.alert(
-        "Invalid Discount",
-        `Discount must be less than the package rate (Rs ${Number(activePackage.price || 0).toLocaleString()}).`
-      );
-    }
-    navigation.navigate("CreateNewInvoice", {
-      fromSchedule: true,
-      billingMonth: firstSessionMonth,
-      existingDraft: preparedInvoice,
-      scheduleChild: {
-        _id: childId,
-        fullName: feeInfo?.child?.fullName || childName,
-        fatherName: feeInfo?.child?.fatherName || "",
-        address: feeInfo?.child?.address || "",
-        package: {
-          _id: activePackage._id,
-          name: activePackage.name,
-          price: activePackage.price,
-          type: "per-month",
-        },
-        discountedPrice: activeDiscount > 0 ? activeDiscount : null,
-      },
-    });
-  };
   const save = async (skipConflicts = false) => {
-    console.log();
-    if (!therapistId || !sessions.length || busy) return;
+    if (!therapistId || !primaryChildId || !sessions.length || busy) return;
     setBusy(true);
     try {
-      const res = await saveChildCustomSchedule(childId, {
+      const childBillingMap = {};
+      for (const cid of selectedChildIds) {
+        const view = getChildBillingView(cid);
+        const isCustomMonthly = Boolean(view.preparedInvoice?.payload?.isCustomPrice);
+        childBillingMap[cid] = {
+          ...(view.feeType ? { feeType: view.feeType } : {}),
+          ...(view.feeType === "per-month" && !isCustomMonthly && view.activePackage
+            ? { packageId: view.activePackage._id }
+            : {}),
+          ...(view.feeType === "per-month" && !isCustomMonthly && view.editedPrice !== ""
+            ? { discountedPrice: Number(view.editedPrice) }
+            : {}),
+          ...(view.feeType === "per-month" && view.preparedInvoice?.payload
+            ? { monthlyInvoicePayload: view.preparedInvoice.payload }
+            : {}),
+        };
+      }
+      const primaryBilling = childBillingMap[primaryChildId] || {};
+
+      const res = await saveChildCustomSchedule(primaryChildId, {
         therapistId,
+        childIds: selectedChildIds,
+        childBillingMap,
         mode: plan?.mode || "weekly",
         sessionMinutes: minutes,
         sessions,
         allowPast,
-        ...(feeType ? { feeType } : {}),
-        ...(feeType === "per-month" &&
-          activePackage && { packageId: activePackage._id }),
-        ...(feeType === "per-month" &&
-          !canChangePackage && {
-            discountedPrice: editedPrice === "" ? null : Number(editedPrice),
-          }),
-        ...(feeType === "per-month" &&
-          preparedInvoice?.payload && {
-            monthlyInvoicePayload: preparedInvoice.payload,
-          }),
+        ...primaryBilling,
         ...(skipConflicts && { skipConflicts: true }),
       });
 
@@ -438,11 +779,16 @@ export default function ChildCustomAppointmentScreen({ navigation, route }) {
 
       const created = res.data?.created ?? 0;
       const skipped = res.data?.skipped ?? 0;
-      const savedInvoice = res.data?.invoice || null;
+      const savedInvoices = Array.isArray(res.data?.invoices)
+        ? res.data.invoices
+        : res.data?.invoice
+          ? [res.data.invoice]
+          : [];
+      const savedInvoice = savedInvoices[0] || null;
 
-      if (savedInvoice) {
+      for (const inv of savedInvoices) {
         try {
-          await sendInvoiceBroadcast(savedInvoice);
+          await sendInvoiceBroadcast(inv);
         } catch (broadcastErr) {
           console.log("sendInvoiceBroadcast error:", broadcastErr?.message);
         }
@@ -457,11 +803,13 @@ export default function ChildCustomAppointmentScreen({ navigation, route }) {
 
       const msg = [
         skipped > 0
-          ? `${created} session(s) added. ${skipped} skipped because of conflicts.`
-          : `${created} session(s) added.`,
-        savedInvoice
-          ? `Invoice ${savedInvoice.invoiceNumber} created & sent.`
-          : null,
+          ? `${created} session(s) added for ${selectedChildIds.length} child(ren). ${skipped} skipped because of conflicts.`
+          : `${created} session(s) added for ${selectedChildIds.length} child(ren).`,
+        savedInvoices.length === 1
+          ? `Invoice ${savedInvoices[0].invoiceNumber} created & sent.`
+          : savedInvoices.length > 1
+            ? `${savedInvoices.length} monthly invoices created & sent.`
+            : null,
       ]
         .filter(Boolean)
         .join("\n");
@@ -503,10 +851,10 @@ export default function ChildCustomAppointmentScreen({ navigation, route }) {
   return (
     <View style={styles.main}>
       <View style={styles.header}>
-        {!!childName && (
+        {!!headerChildrenLabel && (
           <Text style={styles.headerSub} numberOfLines={2}>
             Appointments for{" "}
-            <Text style={styles.headerSub1}>{childName.trim()}</Text>
+            <Text style={styles.headerSub1}>{headerChildrenLabel}</Text>
           </Text>
         )}
       </View>
@@ -518,7 +866,7 @@ export default function ChildCustomAppointmentScreen({ navigation, route }) {
       >
         <Text style={styles.label}>Therapist</Text>
 
-        {selectedTherapist ? (
+        {selectedTherapist && !changingTherapist ? (
           <View style={styles.selectedCard}>
             <View style={styles.selectedTop}>
               <View style={[styles.radio, styles.radioOn]}>
@@ -540,15 +888,25 @@ export default function ChildCustomAppointmentScreen({ navigation, route }) {
           </View>
         ) : (
           <>
-            <View style={styles.searchBox}>
-              <Feather name="search" size={16} color="#94A3B8" />
-              <TextInput
-                style={styles.searchInput}
-                placeholder="Search therapist..."
-                placeholderTextColor="#94A3B8"
-                value={search}
-                onChangeText={setSearch}
-              />
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+              <View style={[styles.searchBox, { flex: 1 }]}>
+                <Feather name="search" size={16} color="#94A3B8" />
+                <TextInput
+                  style={styles.searchInput}
+                  placeholder="Search therapist..."
+                  placeholderTextColor="#94A3B8"
+                  value={search}
+                  onChangeText={setSearch}
+                />
+              </View>
+              {changingTherapist && selectedTherapist && (
+                <TouchableOpacity
+                  style={[styles.changeBtn, { marginBottom: hp(8), height: hp(44), justifyContent: "center" }]}
+                  onPress={() => setChangingTherapist(false)}
+                >
+                  <Text style={styles.changeBtnText}>Done</Text>
+                </TouchableOpacity>
+              )}
             </View>
 
             {loadingList ? (
@@ -556,27 +914,116 @@ export default function ChildCustomAppointmentScreen({ navigation, route }) {
                 color={colors.primary}
                 style={{ marginVertical: 12 }}
               />
-            ) : therapists.length === 0 ? (
+            ) : displayedTherapists.length === 0 ? (
               <Text style={styles.muted}>No therapists found.</Text>
             ) : (
-              therapists.map((t) => {
-                const id = t._id || t.id;
+              displayedTherapists.map((t) => {
+                const id = String(t._id || t.id);
+                const isSel = selectedTherapist && String(selectedTherapist._id || selectedTherapist.id) === id;
                 return (
                   <TouchableOpacity
                     key={id}
-                    style={styles.therapistRow}
+                    style={[
+                      styles.therapistRow,
+                      isSel && { borderColor: colors.primary, backgroundColor: "#EFF6FF" },
+                    ]}
                     onPress={() => pickTherapist(t)}
                     activeOpacity={0.8}
                   >
-                    <View style={styles.radio} />
-                    <Text style={styles.therapistName} numberOfLines={1}>
-                      {t.fullName || t.name}
-                    </Text>
-                    {renderSpecChips(t)}
+                    <View style={[styles.radio, isSel && styles.radioOn]}>
+                      {isSel && <View style={styles.radioDot} />}
+                    </View>
+                    <View style={{ flex: 1 }}>
+                      <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                        <Text style={styles.therapistName} numberOfLines={1}>
+                          {t.fullName || t.name}
+                        </Text>
+                        {isSel && (
+                          <View style={[styles.chip, { backgroundColor: "#DBEAFE" }]}>
+                            <Text style={[styles.chipText, { color: "#1D4ED8" }]}>Selected</Text>
+                          </View>
+                        )}
+                      </View>
+                      {renderSpecChips(t)}
+                    </View>
                   </TouchableOpacity>
                 );
               })
             )}
+          </>
+        )}
+
+        {/* Dynamic Single-Select or Multi-Select Child Selector based on Therapist's Service */}
+        {!!selectedTherapist && (
+          <>
+            <View style={styles.childSectionHead}>
+              <Text style={styles.label}>
+                {isMultiAllowed ? "Children (Multi-Select)" : "Child (Single Select)"}
+              </Text>
+              <View
+                style={[
+                  styles.modePill,
+                  { backgroundColor: isMultiAllowed ? "#E0F2FE" : "#F1F5F9" },
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.modePillText,
+                    { color: isMultiAllowed ? "#0369A1" : "#475569" },
+                  ]}
+                >
+                  {isMultiAllowed ? "Multi-Child Service" : "1 Child Only"}
+                </Text>
+              </View>
+            </View>
+
+            <View style={styles.selectedCard}>
+              {selectedChildren.length > 0 ? (
+                <View style={styles.selectedChildChips}>
+                  {selectedChildren.map((c) => (
+                    <View key={c.id} style={styles.selectedChildChip}>
+                      <Text style={styles.selectedChildChipText} numberOfLines={1}>
+                        {c.fullName}
+                      </Text>
+                      {(isMultiAllowed || selectedChildren.length > 1) && (
+                        <TouchableOpacity
+                          onPress={() => removeSelectedChild(c.id)}
+                          hitSlop={8}
+                        >
+                          <Feather name="x" size={14} color="#0369A1" />
+                        </TouchableOpacity>
+                      )}
+                    </View>
+                  ))}
+                </View>
+              ) : (
+                <Text style={styles.muted}>No child selected yet.</Text>
+              )}
+
+              <TouchableOpacity
+                style={styles.pickChildTrigger}
+                onPress={() => {
+                  setChildSearch("");
+                  setChildPickerOpen(true);
+                }}
+                activeOpacity={0.8}
+              >
+                <Feather
+                  name={isMultiAllowed ? "user-plus" : "user"}
+                  size={15}
+                  color={colors.primary}
+                />
+                <Text style={styles.changeBtnText}>
+                  {isMultiAllowed
+                    ? selectedChildren.length
+                      ? `Add / Manage Children (${selectedChildren.length})`
+                      : "Select Children"
+                    : selectedChildren.length
+                      ? "Change Child"
+                      : "Select Child"}
+                </Text>
+              </TouchableOpacity>
+            </View>
           </>
         )}
 
@@ -647,10 +1094,11 @@ export default function ChildCustomAppointmentScreen({ navigation, route }) {
           </View>
         </TouchableOpacity>
 
-        {!!therapistId && (
+        {!!therapistId && !!primaryChildId && (
           <CustomSlotPicker
-            key={`${therapistId}|${minutes}|${slotGap}|${allowPast}`}
-            childId={childId}
+            key={`${therapistId}|${selectedChildIdsKey}|${minutes}|${slotGap}|${allowPast}`}
+            childId={primaryChildId}
+            childIds={selectedChildIds}
             therapistId={therapistId}
             minutes={minutes}
             slotGap={slotGap}
@@ -659,189 +1107,188 @@ export default function ChildCustomAppointmentScreen({ navigation, route }) {
             onChange={handlePlan}
           />
         )}
-        {sessions.length > 0 ? (
+        {sessions.length > 0 && selectedChildren.length > 0 ? (
           <>
             <Text style={styles.label}>
-              Fee type {isFeeCompulsory ? "*" : "(Optional)"}
+              {selectedChildren.length > 1
+                ? `Billing Mode (${selectedChildren.length} Children)`
+                : `Fee type ${getChildBillingView(primaryChildId).isFeeCompulsory ? "*" : "(Optional)"}`}
             </Text>
 
-            {/* Rule 2: Show existing monthly invoice card + Eye button when multi-day & already invoiced */}
-            {!isSingleDay &&
-              hasFirstMonthInvoice &&
-              feeInfo?.firstMonthInvoice && (
-                <View
-                  style={[
-                    styles.feeCard,
-                    {
-                      marginTop: 0,
-                      marginBottom: 10,
-                      backgroundColor: "#EFF6FF",
-                      borderColor: "#BFDBFE",
-                    },
-                  ]}
-                >
-                  <View style={styles.feeRow}>
-                    <View style={{ flex: 1 }}>
-                      <Text style={[styles.feeLine, { color: "#1E40AF" }]}>
-                        Monthly invoice already exists ({firstSessionMonth})
-                      </Text>
-                      <Text style={styles.feeSub}>
-                        {feeInfo.firstMonthInvoice.invoiceNumber} · Rs{" "}
-                        {Number(
-                          feeInfo.firstMonthInvoice.totalAmount || 0,
-                        ).toLocaleString()}{" "}
-                        ({feeInfo.firstMonthInvoice.status})
-                      </Text>
-                    </View>
+            {/* 3-option quick billing bar when multiple children are selected */}
+            {selectedChildren.length > 1 && (
+              <View style={styles.multiModeRow}>
+                {(isSingleDay
+                  ? [{ id: "all-per-session", label: "All Per Session" }]
+                  : [
+                      { id: "all-per-session", label: "All Per Session" },
+                      { id: "all-per-month", label: "All Per Month" },
+                      { id: "custom", label: "Custom" },
+                    ]
+                ).map((opt) => {
+                  const active = multiBillingMode === opt.id;
+                  return (
                     <TouchableOpacity
-                      style={styles.changeBtn}
-                      onPress={() =>
-                        navigation.navigate("InvoiceView", {
-                          invoiceId: feeInfo.firstMonthInvoice._id,
-                        })
-                      }
+                      key={opt.id}
+                      style={[styles.multiModeBtn, active && styles.multiModeBtnOn]}
+                      onPress={() => applyMultiBillingMode(opt.id)}
+                      activeOpacity={0.8}
                     >
-                      <Feather name="eye" size={16} color={colors.primary} />
+                      <Text
+                        style={[styles.multiModeText, active && styles.multiModeTextOn]}
+                        numberOfLines={1}
+                      >
+                        {opt.label}
+                      </Text>
                     </TouchableOpacity>
-                  </View>
-                </View>
-              )}
-
-            {/* Dynamic fee options from Rules 1, 2, 3 */}
-            <View style={styles.feeTypeRow}>
-              {visibleFeeOptions.map((o) => (
-                <TouchableOpacity
-                  key={o.key}
-                  style={[
-                    styles.feeTypeBtn,
-                    feeType === o.key && styles.feeTypeBtnOn,
-                  ]}
-                  onPress={() => chooseFeeType(o.key)}
-                  activeOpacity={0.8}
-                >
-                  <Text
-                    style={[
-                      styles.feeTypeText,
-                      feeType === o.key && styles.feeTypeTextOn,
-                    ]}
-                  >
-                    {o.text}
-                  </Text>
-                </TouchableOpacity>
-              ))}
-            </View>
-
-            {/* Per-Session info (Rule 4: NO Generate Invoice button here) */}
-            {feeType === "per-session" && (
-              <View style={styles.feeCard}>
-                {perSessionFee === null ? (
-                  <Text style={styles.feeWarn}>
-                    No fee set for {minutes} min. Add the system session fee in
-                    Settings.
-                  </Text>
-                ) : (
-                  <>
-                    <Text style={styles.feeLine}>
-                      Rs {Number(perSessionFee).toLocaleString()} per session
-                    </Text>
-                    <Text style={styles.feeSub}>
-                      {sessions.length} session(s) = Rs{" "}
-                      {(perSessionFee * sessions.length).toLocaleString()}
-                    </Text>
-                  </>
-                )}
+                  );
+                })}
               </View>
             )}
 
-            {/* Per-Month card (Rule 4 Generate Invoice + Eye preview, Rule 5 Lock Package / Edit Price) */}
-            {feeType === "per-month" && (
-              <View style={styles.feeCard}>
-                {activePackage ? (
-                  <>
-                    <View style={styles.feeRow}>
-                      <View style={{ flex: 1 }}>
-                        <Text style={styles.feeLine}>{activePackage.name}</Text>
-                        <Text style={styles.feeSub}>
-                          Rs {Number(activePackage.price || 0).toLocaleString()}/month
-                          {activeDiscount > 0
-                            ? ` · Discount: Rs ${activeDiscount.toLocaleString()} · Net: Rs ${effectiveMonthlyPrice.toLocaleString()}`
-                            : ""}
-                        </Text>
-                      </View>
-
-                      {canChangePackage ? (
-                        <TouchableOpacity
-                          onPress={() => setPackagePickerOpen(true)}
-                          style={styles.changeBtn}
-                        >
-                          <Text style={styles.changeBtnText}>Change</Text>
-                        </TouchableOpacity>
-                      ) : (
-                        <TouchableOpacity
-                          onPress={() => setEditingPrice((v) => !v)}
-                          style={styles.changeBtn}
-                        >
-                          <Feather name="edit-2" size={13} color={colors.primary} />
-                          <Text style={styles.changeBtnText}>
-                            {editingPrice ? "Done" : "Edit Discount"}
-                          </Text>
-                        </TouchableOpacity>
-                      )}
-                    </View>
-
-                    {!canChangePackage && (
-                      <Text style={[styles.hint, { marginTop: 6, color: "#B45309" }]}>
-                        Package cannot be changed while child has active sessions. You can only edit the discount.
+            {/* BULK VIEW 1: All Per Session */}
+            {selectedChildren.length > 1 && multiBillingMode === "all-per-session" && (() => {
+              const firstView = getChildBillingView(primaryChildId);
+              const rate = firstView.perSessionFee;
+              return (
+                <View style={styles.feeCard}>
+                  {rate === null ? (
+                    <Text style={styles.feeWarn}>
+                      No fee set for {minutes} min. Add the system session fee in Settings.
+                    </Text>
+                  ) : (
+                    <>
+                      <Text style={styles.feeLine}>
+                        Rs {Number(rate).toLocaleString()} per session / child
                       </Text>
-                    )}
+                      <Text style={styles.feeSub}>
+                        {selectedChildren.length} children × {sessions.length} session(s) = Rs{" "}
+                        {(rate * sessions.length * selectedChildren.length).toLocaleString()} total
+                      </Text>
+                    </>
+                  )}
+                </View>
+              );
+            })()}
 
-                    {!canChangePackage && editingPrice && (
-                      <View style={{ marginTop: 10 }}>
-                        <Text style={styles.feeSub}>Child Discount Amount (PKR)</Text>
-                        <TextInput
-                          style={[styles.searchBox, { marginTop: 4, marginBottom: 0 }]}
-                          keyboardType="numeric"
-                          value={editedPrice}
-                          onChangeText={(t) => setEditedPrice(t.replace(/[^0-9.]/g, ""))}
-                          placeholder="Enter discount amount (e.g. 2000)"
-                          placeholderTextColor="#94A3B8"
-                        />
+            {/* BULK VIEW 2: All Per Month (One-click batch invoice generation) */}
+            {selectedChildren.length > 1 && multiBillingMode === "all-per-month" && (() => {
+              const eligible = selectedChildren.filter(
+                (c) => !getChildBillingView(c.id).hasFirstMonthInvoice,
+              );
+              const alreadyInvoiced = selectedChildren.filter(
+                (c) => getChildBillingView(c.id).hasFirstMonthInvoice,
+              );
+              const preparedCount = eligible.filter(
+                (c) => Boolean(getChildBillingView(c.id).preparedInvoice),
+              ).length;
+              const allPrepared = eligible.length > 0 && preparedCount === eligible.length;
+              const combinedTotal = eligible.reduce((sum, c) => {
+                const inv = getChildBillingView(c.id).preparedInvoice;
+                return sum + Number(inv?.preview?.totalAmount || 0);
+              }, 0);
+
+              return (
+                <View style={styles.feeCard}>
+                  {alreadyInvoiced.map((c) => {
+                    const inv = getChildBillingView(c.id).info?.firstMonthInvoice;
+                    return (
+                      <View
+                        key={`existing-${c.id}`}
+                        style={[
+                          styles.feeRow,
+                          {
+                            padding: 8,
+                            borderRadius: 10,
+                            backgroundColor: "#EFF6FF",
+                            marginBottom: 8,
+                          },
+                        ]}
+                      >
+                        <View style={{ flex: 1 }}>
+                          <Text style={[styles.feeLine, { fontSize: fontSize(13), color: "#1E40AF" }]}>
+                            {c.fullName} — Invoice exists ({firstSessionMonth})
+                          </Text>
+                          {!!inv && (
+                            <Text style={styles.feeSub}>
+                              {inv.invoiceNumber} · Rs {Number(inv.totalAmount || 0).toLocaleString()} ({inv.status})
+                            </Text>
+                          )}
+                        </View>
+                        {!!inv && (
+                          <TouchableOpacity
+                            style={styles.changeBtn}
+                            onPress={() => navigation.navigate("InvoiceView", { invoiceId: inv._id })}
+                          >
+                            <Feather name="eye" size={15} color={colors.primary} />
+                          </TouchableOpacity>
+                        )}
                       </View>
-                    )}
+                    );
+                  })}
 
-
-                    {/* Rule 4: Generate Monthly Invoice -> CreateNewInvoice -> Preview via Eye button */}
-                                        {/* Rule 4: Clear instruction + Generate Monthly Invoice button */}
-                    {!preparedInvoice ? (
-                      <View style={styles.invoicePromptBox}>
-                        <View style={styles.invoicePromptHeader}>
-                          <Feather
-                            name="info"
-                            size={15}
-                            color="#B45309"
-                          />
-                          <Text style={styles.invoicePromptText}>
-                            Action required: Tap{" "}
-                            <Text style={{ fontFamily: fonts.bold }}>
-                              Generate Monthly Invoice
-                            </Text>{" "}
-                            below to prepare the {firstSessionMonth} invoice before
-                            you can review and save this schedule.
+                  {eligible.map((c) => {
+                    const view = getChildBillingView(c.id);
+                    return (
+                      <View key={`elig-${c.id}`} style={styles.batchChildRow}>
+                        <View style={{ flex: 1 }}>
+                          <Text style={styles.feeLine} numberOfLines={1}>
+                            {c.fullName}
+                          </Text>
+                          <Text style={styles.feeSub} numberOfLines={1}>
+                            {view.preparedInvoice
+                              ? `Ready · Rs ${Number(view.preparedInvoice.preview?.totalAmount || 0).toLocaleString()}`
+                              : view.activePackage
+                                ? `${view.activePackage.name} · Rs ${Number(view.activePackage.price || 0).toLocaleString()}`
+                                : "No package (set package or custom price in invoice)"}
                           </Text>
                         </View>
+                        {view.preparedInvoice ? (
+                          <TouchableOpacity
+                            style={styles.changeBtn}
+                            onPress={() =>
+                              navigation.navigate("InvoiceView", {
+                                previewInvoice: view.preparedInvoice.preview,
+                              })
+                            }
+                          >
+                            <Feather name="eye" size={15} color={colors.primary} />
+                          </TouchableOpacity>
+                        ) : (
+                          <TouchableOpacity
+                            style={styles.changeBtn}
+                            onPress={() => setPackagePickerChildId(String(c.id))}
+                          >
+                            <Text style={styles.changeBtnText}>
+                              {view.activePackage ? "Change" : "Package"}
+                            </Text>
+                          </TouchableOpacity>
+                        )}
+                      </View>
+                    );
+                  })}
 
+                  {eligible.length > 0 && (
+                    !allPrepared ? (
+                      <View style={styles.invoicePromptBox}>
+                        <View style={styles.invoicePromptHeader}>
+                          <Feather name="info" size={15} color="#B45309" />
+                          <Text style={styles.invoicePromptText}>
+                            Tap below to review packages &amp; generate all{" "}
+                            <Text style={{ fontFamily: fonts.bold }}>
+                              {eligible.length} monthly invoice(s)
+                            </Text>{" "}
+                            for {firstSessionMonth} in one step.
+                          </Text>
+                        </View>
                         <TouchableOpacity
                           style={styles.generateInvoiceBtn}
-                          onPress={openCreateMonthlyInvoice}
+                          onPress={openCreateBatchMonthlyInvoices}
                           activeOpacity={0.85}
                         >
-                          <Feather
-                            name="file-plus"
-                            size={16}
-                            color="#FFFFFF"
-                          />
+                          <Feather name="file-plus" size={16} color="#FFFFFF" />
                           <Text style={styles.generateInvoiceBtnText}>
-                            Generate Monthly Invoice ({firstSessionMonth})
+                            Generate Monthly Invoices ({eligible.length} Children)
                           </Text>
                         </TouchableOpacity>
                       </View>
@@ -850,7 +1297,7 @@ export default function ChildCustomAppointmentScreen({ navigation, route }) {
                         style={[
                           styles.feeCard,
                           {
-                            marginTop: 12,
+                            marginTop: 10,
                             borderColor: "#0D9488",
                             backgroundColor: "#F0FDFA",
                           },
@@ -858,77 +1305,274 @@ export default function ChildCustomAppointmentScreen({ navigation, route }) {
                       >
                         <View style={styles.feeRow}>
                           <View style={{ flex: 1 }}>
-                            <Text
-                              style={[styles.feeLine, { color: "#0F766E" }]}
-                            >
-                              Invoice Ready (Saves with Schedule)
+                            <Text style={[styles.feeLine, { color: "#0F766E" }]}>
+                              All {eligible.length} Invoices Ready (Saves with Schedule)
                             </Text>
                             <Text style={styles.feeSub}>
-                              {firstSessionMonth} · Total: Rs{" "}
-                              {Number(
-                                preparedInvoice.preview?.totalAmount || 0,
-                              ).toLocaleString()}
+                              {firstSessionMonth} · Combined Total: Rs {combinedTotal.toLocaleString()}
                             </Text>
                           </View>
+                          <TouchableOpacity
+                            style={styles.changeBtn}
+                            onPress={openCreateBatchMonthlyInvoices}
+                          >
+                            <Feather name="edit-2" size={14} color={colors.primary} />
+                            <Text style={styles.changeBtnText}>Edit All</Text>
+                          </TouchableOpacity>
+                        </View>
+                      </View>
+                    )
+                  )}
+                </View>
+              );
+            })()}
 
-                          {/* Eye button: preview formatted invoice before saving */}
+            {/* SINGLE CHILD OR CUSTOM PER-CHILD MODE */}
+            {(selectedChildren.length === 1 || multiBillingMode === "custom") &&
+              selectedChildren.map((childObj) => {
+              const cid = String(childObj.id);
+              const view = getChildBillingView(cid);
+              return (
+                <View
+                  key={cid}
+                  style={
+                    selectedChildren.length > 1
+                      ? styles.multiChildBillingBox
+                      : undefined
+                  }
+                >
+                  {selectedChildren.length > 1 && (
+                    <View style={styles.multiChildBillingHead}>
+                      <Text style={styles.multiChildBillingName} numberOfLines={1}>
+                        {childObj.fullName}
+                      </Text>
+                      <View
+                        style={[
+                          styles.chip,
+                          {
+                            backgroundColor: view.ready ? "#DCFCE7" : "#FEF3C7",
+                          },
+                        ]}
+                      >
+                        <Text
+                          style={[
+                            styles.chipText,
+                            { color: view.ready ? "#15803D" : "#B45309" },
+                          ]}
+                        >
+                          {view.ready ? "Ready" : "Required"}
+                        </Text>
+                      </View>
+                    </View>
+                  )}
+
+                  {!isSingleDay &&
+                    view.hasFirstMonthInvoice &&
+                    view.info?.firstMonthInvoice && (
+                      <View
+                        style={[
+                          styles.feeCard,
+                          {
+                            marginTop: 0,
+                            marginBottom: 10,
+                            backgroundColor: "#EFF6FF",
+                            borderColor: "#BFDBFE",
+                          },
+                        ]}
+                      >
+                        <View style={styles.feeRow}>
+                          <View style={{ flex: 1 }}>
+                            <Text style={[styles.feeLine, { color: "#1E40AF" }]}>
+                              Monthly invoice already exists ({firstSessionMonth})
+                            </Text>
+                            <Text style={styles.feeSub}>
+                              {view.info.firstMonthInvoice.invoiceNumber} · Rs{" "}
+                              {Number(
+                                view.info.firstMonthInvoice.totalAmount || 0,
+                              ).toLocaleString()}{" "}
+                              ({view.info.firstMonthInvoice.status})
+                            </Text>
+                          </View>
                           <TouchableOpacity
                             style={styles.changeBtn}
                             onPress={() =>
                               navigation.navigate("InvoiceView", {
-                                previewInvoice: preparedInvoice.preview,
+                                invoiceId: view.info.firstMonthInvoice._id,
                               })
                             }
                           >
-                            <Feather
-                              name="eye"
-                              size={16}
-                              color={colors.primary}
-                            />
-                          </TouchableOpacity>
-
-                          {/* Edit button: reopen CreateNewInvoice */}
-                          <TouchableOpacity
-                            style={[styles.changeBtn, { marginLeft: 6 }]}
-                            onPress={openCreateMonthlyInvoice}
-                          >
-                            <Feather
-                              name="edit-2"
-                              size={14}
-                              color={colors.primary}
-                            />
+                            <Feather name="eye" size={16} color={colors.primary} />
                           </TouchableOpacity>
                         </View>
                       </View>
                     )}
-                  </>
-                ) : (
-                  <TouchableOpacity
-                    style={styles.feeRow}
-                    onPress={() => setPackagePickerOpen(true)}
-                  >
-                    <Feather
-                      name="plus-circle"
-                      size={18}
-                      color={colors.primary}
-                    />
-                    <Text
-                      style={[
-                        styles.feeLine,
-                        { marginLeft: 8, color: colors.primary },
-                      ]}
-                    >
-                      Select or create a package
-                    </Text>
-                  </TouchableOpacity>
-                )}
-              </View>
-            )}
+
+                  <View style={styles.feeTypeRow}>
+                    {view.visibleFeeOptions.map((o) => (
+                      <TouchableOpacity
+                        key={o.key}
+                        style={[
+                          styles.feeTypeBtn,
+                          view.feeType === o.key && styles.feeTypeBtnOn,
+                        ]}
+                        onPress={() => chooseFeeTypeForChild(cid, o.key)}
+                        activeOpacity={0.8}
+                      >
+                        <Text
+                          style={[
+                            styles.feeTypeText,
+                            view.feeType === o.key && styles.feeTypeTextOn,
+                          ]}
+                        >
+                          {o.text}
+                        </Text>
+                      </TouchableOpacity>
+                    ))}
+                  </View>
+
+                  {view.feeType === "per-session" && (
+                    <View style={styles.feeCard}>
+                      {view.perSessionFee === null ? (
+                        <Text style={styles.feeWarn}>
+                          No fee set for {minutes} min. Add the system session fee in
+                          Settings.
+                        </Text>
+                      ) : (
+                        <>
+                          <Text style={styles.feeLine}>
+                            Rs {Number(view.perSessionFee).toLocaleString()} per session
+                          </Text>
+                          <Text style={styles.feeSub}>
+                            {sessions.length} session(s) = Rs{" "}
+                            {(view.perSessionFee * sessions.length).toLocaleString()}
+                          </Text>
+                        </>
+                      )}
+                    </View>
+                  )}
+
+                  {view.feeType === "per-month" && (
+                    <View style={styles.feeCard}>
+                      {view.activePackage ? (
+                        <View style={styles.feeRow}>
+                          <View style={{ flex: 1 }}>
+                            <Text style={styles.feeLine}>{view.activePackage.name}</Text>
+                            <Text style={styles.feeSub}>
+                              Rs {Number(view.activePackage.price || 0).toLocaleString()}/month
+                              {view.activeDiscount > 0
+                                ? ` · Discount: Rs ${view.activeDiscount.toLocaleString()} · Net: Rs ${view.effectiveMonthlyPrice.toLocaleString()}`
+                                : ""}
+                            </Text>
+                          </View>
+                          <TouchableOpacity
+                            onPress={() => setPackagePickerChildId(cid)}
+                            style={styles.changeBtn}
+                          >
+                            <Text style={styles.changeBtnText}>Change</Text>
+                          </TouchableOpacity>
+                        </View>
+                      ) : (
+                        <TouchableOpacity
+                          style={styles.feeRow}
+                          onPress={() => setPackagePickerChildId(cid)}
+                        >
+                          <Feather
+                            name="plus-circle"
+                            size={18}
+                            color={colors.primary}
+                          />
+                          <Text
+                            style={[
+                              styles.feeLine,
+                              { marginLeft: 8, color: colors.primary },
+                            ]}
+                          >
+                            Select a package (or set custom price in invoice)
+                          </Text>
+                        </TouchableOpacity>
+                      )}
+
+                      {!view.preparedInvoice ? (
+                        <View style={styles.invoicePromptBox}>
+                          <View style={styles.invoicePromptHeader}>
+                            <Feather name="info" size={15} color="#B45309" />
+                            <Text style={styles.invoicePromptText}>
+                              Action required: Tap{" "}
+                              <Text style={{ fontFamily: fonts.bold }}>
+                                Generate Monthly Invoice
+                              </Text>{" "}
+                              below to prepare {childObj.fullName}'s {firstSessionMonth} invoice before
+                              saving.
+                            </Text>
+                          </View>
+
+                          <TouchableOpacity
+                            style={styles.generateInvoiceBtn}
+                            onPress={() => openCreateMonthlyInvoiceForChild(childObj)}
+                            activeOpacity={0.85}
+                          >
+                            <Feather name="file-plus" size={16} color="#FFFFFF" />
+                            <Text style={styles.generateInvoiceBtnText}>
+                              Generate Monthly Invoice ({firstSessionMonth})
+                            </Text>
+                          </TouchableOpacity>
+                        </View>
+                      ) : (
+                        <View
+                          style={[
+                            styles.feeCard,
+                            {
+                              marginTop: 12,
+                              borderColor: "#0D9488",
+                              backgroundColor: "#F0FDFA",
+                            },
+                          ]}
+                        >
+                          <View style={styles.feeRow}>
+                            <View style={{ flex: 1 }}>
+                              <Text style={[styles.feeLine, { color: "#0F766E" }]}>
+                                Invoice Ready (Saves with Schedule)
+                              </Text>
+                              <Text style={styles.feeSub}>
+                                {firstSessionMonth} · Total: Rs{" "}
+                                {Number(
+                                  view.preparedInvoice.preview?.totalAmount || 0,
+                                ).toLocaleString()}
+                              </Text>
+                            </View>
+
+                            <TouchableOpacity
+                              style={styles.changeBtn}
+                              onPress={() =>
+                                navigation.navigate("InvoiceView", {
+                                  previewInvoice: view.preparedInvoice.preview,
+                                })
+                              }
+                            >
+                              <Feather name="eye" size={16} color={colors.primary} />
+                            </TouchableOpacity>
+
+                            <TouchableOpacity
+                              style={[styles.changeBtn, { marginLeft: 6 }]}
+                              onPress={() => openCreateMonthlyInvoiceForChild(childObj)}
+                            >
+                              <Feather name="edit-2" size={14} color={colors.primary} />
+                            </TouchableOpacity>
+                          </View>
+                        </View>
+                      )}
+                    </View>
+                  )}
+                </View>
+              );
+            })}
           </>
         ) : (
           !!therapistId && (
             <Text style={[styles.hint, { marginTop: 10 }]}>
-              Select session date(s) above to see fee options.
+              {!primaryChildId
+                ? "Select child(ren) above to pick dates and times."
+                : "Select session date(s) above to see fee options."}
             </Text>
           )
         )}
@@ -951,11 +1595,7 @@ export default function ChildCustomAppointmentScreen({ navigation, route }) {
           <View style={styles.footerHintRow}>
             <Feather name="alert-circle" size={14} color="#B45309" />
             <Text style={styles.footerHintText}>
-              {feeType === "per-month" && !activePackage
-                ? "Select a monthly package above to continue."
-                : feeType === "per-month" && activePackage && !preparedInvoice
-                ? `Tap "Generate Monthly Invoice (${firstSessionMonth})" above to enable Review.`
-                : "Select a fee type above to continue."}
+              Complete fee type &amp; monthly invoice selection for all selected child(ren) above to continue.
             </Text>
           </View>
         )}
@@ -1072,14 +1712,115 @@ export default function ChildCustomAppointmentScreen({ navigation, route }) {
         </View>
       </Modal>
       <PackagePickerModal
-        visible={packagePickerOpen}
-        selectedId={activePackage?._id}
-        onClose={() => setPackagePickerOpen(false)}
+        visible={!!packagePickerChildId}
+        selectedId={
+          packagePickerChildId
+            ? getChildBillingView(packagePickerChildId).activePackage?._id
+            : null
+        }
+        onClose={() => setPackagePickerChildId(null)}
         onSelect={(pkg) => {
-          setPickedPackage({ _id: pkg._id, name: pkg.name, price: pkg.price });
-          setPackagePickerOpen(false);
+          if (packagePickerChildId) {
+            updateChildBilling(packagePickerChildId, {
+              pickedPackage: { _id: pkg._id, name: pkg.name, price: pkg.price },
+              preparedInvoice: null,
+            });
+          }
+          setPackagePickerChildId(null);
         }}
       />
+
+      {/* Child Multi/Single Picker Modal */}
+      <Modal
+        visible={childPickerOpen}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setChildPickerOpen(false)}
+      >
+        <View style={styles.overlay}>
+          <View style={[styles.sheet, { paddingBottom: 20 + insets.bottom }]}>
+            <View style={styles.sheetHeader}>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.sheetTitle}>
+                  {isMultiAllowed ? "Select Children" : "Select Child"}
+                </Text>
+                <Text style={styles.hint}>
+                  {isMultiAllowed
+                    ? "This service supports multiple children in a single session."
+                    : "This service allows 1 child per session."}
+                </Text>
+              </View>
+              <TouchableOpacity onPress={() => setChildPickerOpen(false)}>
+                <Feather name="x" size={22} color="#64748B" />
+              </TouchableOpacity>
+            </View>
+
+            <View style={[styles.searchBox, { marginTop: 8 }]}>
+              <Feather name="search" size={16} color="#94A3B8" />
+              <TextInput
+                style={styles.searchInput}
+                placeholder="Search child..."
+                placeholderTextColor="#94A3B8"
+                value={childSearch}
+                onChangeText={setChildSearch}
+              />
+            </View>
+
+            {loadingChildren ? (
+              <ActivityIndicator color={colors.primary} style={{ marginVertical: 14 }} />
+            ) : displayedChildOptions.length === 0 ? (
+              <Text style={styles.muted}>No children found.</Text>
+            ) : (
+              <ScrollView style={{ maxHeight: 340 }} keyboardShouldPersistTaps="handled">
+                {displayedChildOptions.map((c) => {
+                  const cid = String(c._id || c.id);
+                  const checked = selectedChildIds.includes(cid);
+                  return (
+                    <TouchableOpacity
+                      key={cid}
+                      style={[
+                        styles.therapistRow,
+                        checked && { borderColor: colors.primary, backgroundColor: "#EFF6FF" },
+                      ]}
+                      onPress={() => toggleChildOption(c)}
+                      activeOpacity={0.8}
+                    >
+                      {isMultiAllowed ? (
+                        <View style={[styles.checkboxBox, checked && styles.checkboxBoxOn]}>
+                          {checked && <Feather name="check" size={13} color="#FFFFFF" />}
+                        </View>
+                      ) : (
+                        <View style={[styles.radio, checked && styles.radioOn]}>
+                          {checked && <View style={styles.radioDot} />}
+                        </View>
+                      )}
+                      <Text style={styles.therapistName} numberOfLines={1}>
+                        {c.fullName || c.name}
+                      </Text>
+                      {checked && (
+                        <View style={[styles.chip, { backgroundColor: "#DBEAFE" }]}>
+                          <Text style={[styles.chipText, { color: "#1D4ED8" }]}>Selected</Text>
+                        </View>
+                      )}
+                    </TouchableOpacity>
+                  );
+                })}
+              </ScrollView>
+            )}
+
+            {isMultiAllowed && (
+              <TouchableOpacity
+                style={[styles.primaryBtn, { marginTop: 12 }]}
+                onPress={() => setChildPickerOpen(false)}
+              >
+                <Text style={styles.primaryText}>
+                  Done ({selectedChildren.length} selected)
+                </Text>
+              </TouchableOpacity>
+            )}
+          </View>
+        </View>
+      </Modal>
     </View>
   );
 }
@@ -1456,5 +2197,107 @@ const styles = StyleSheet.create({
     fontFamily: fonts.regular,
     color: "#64748B",
     marginTop: 2,
+  },
+  childSectionHead: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    marginTop: hp(8),
+  },
+  modePill: {
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 12,
+  },
+  modePillText: {
+    fontSize: fontSize(11),
+    fontFamily: fonts.semiBold,
+  },
+  selectedChildChips: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 8,
+    marginBottom: 10,
+  },
+  selectedChildChip: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 16,
+    backgroundColor: "#E0F2FE",
+  },
+  selectedChildChipText: {
+    fontSize: fontSize(12),
+    fontFamily: fonts.semiBold,
+    color: "#0369A1",
+    maxWidth: 180,
+  },
+  pickChildTrigger: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 6,
+    paddingVertical: 9,
+    borderRadius: 10,
+    backgroundColor: "#E8F2FC",
+  },
+  multiChildBillingBox: {
+    marginBottom: 14,
+    padding: wp(12),
+    borderRadius: wp(14),
+    backgroundColor: "#F8FAFC",
+    borderWidth: 1,
+    borderColor: "#CBD5E1",
+  },
+  multiChildBillingHead: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    marginBottom: 10,
+    gap: 8,
+  },
+  multiChildBillingName: {
+    flex: 1,
+    fontSize: fontSize(14),
+    fontFamily: fonts.bold,
+    color: "#0F172A",
+  },
+  multiModeRow: {
+    flexDirection: "row",
+    gap: 8,
+    marginBottom: 10,
+  },
+  multiModeBtn: {
+    flex: 1,
+    paddingVertical: 10,
+    paddingHorizontal: 6,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: "#CBD5E1",
+    backgroundColor: "#FFFFFF",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  multiModeBtnOn: {
+    backgroundColor: colors.primary,
+    borderColor: colors.primary,
+  },
+  multiModeText: {
+    fontSize: fontSize(12),
+    fontFamily: fonts.semiBold,
+    color: "#334155",
+  },
+  multiModeTextOn: {
+    color: "#FFFFFF",
+  },
+  batchChildRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    paddingVertical: 8,
+    borderBottomWidth: 1,
+    borderBottomColor: "#F1F5F9",
   },
 });

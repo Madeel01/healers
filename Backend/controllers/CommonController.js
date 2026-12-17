@@ -1,5 +1,7 @@
+const mongoose = require("mongoose");
 const User = require("../models/User");
 const TherapistAssignment = require("../models/TherapistAssignment");
+const Service = require("../models/Service");
 const normalizeCnic = (v = "") => {
   const d = String(v).replace(/\D/g, "");
   return d.length === 13 ? `${d.slice(0, 5)}-${d.slice(5, 12)}-${d.slice(12)}` : null;
@@ -75,12 +77,26 @@ exports.getUsersByRole = async (req, res) => {
         specialty: { $exists: true, $ne: "" },
       }).select("specialty").lean();
 
+      const speciality = [...new Set(assignments.map((a) => String(a.specialty)))];
+      const validSvcIds = speciality.filter((id) => mongoose.isValidObjectId(id));
+      const multiSvcs = validSvcIds.length
+        ? await Service.find({
+            _id: { $in: validSvcIds },
+            isActive: true,
+            allowMultipleChildren: true,
+          })
+            .select("_id")
+            .lean()
+        : [];
+
       return res.status(200).json({
         success: true,
         count: 1,
         data: [{
           ...therapist,
-          speciality: [...new Set(assignments.map(a => a.specialty))],
+          speciality,
+          allowMultipleChildren: multiSvcs.length > 0,
+          multiChildServiceIds: multiSvcs.map((s) => String(s._id)),
         }],
       });
     }
@@ -100,12 +116,12 @@ exports.getUsersByRole = async (req, res) => {
     let responseData = users;
 
     if (role === "Child" && therapistId) {
-      const assignment = await TherapistAssignment.findOne({
+      const assignments = await TherapistAssignment.find({
         therapistId,
-      }).select("childIds");
+      }).select("childIds").lean();
 
       const assignedSet = new Set(
-        (assignment?.childIds || []).map((id) => id.toString())
+        assignments.flatMap((a) => (a.childIds || []).map((id) => id.toString()))
       );
 
       responseData = users.map((u) => ({
@@ -123,16 +139,36 @@ exports.getUsersByRole = async (req, res) => {
       ).lean();
 
       const map = new Map();
+      const allSvcIds = new Set();
       for (const r of rows) {
         const key = String(r.therapistId);
+        const spec = String(r.specialty);
         if (!map.has(key)) map.set(key, new Set());
-        map.get(key).add(r.specialty);
+        map.get(key).add(spec);
+        if (mongoose.isValidObjectId(spec)) allSvcIds.add(spec);
       }
 
-      responseData = users.map((u) => ({
-        ...u,
-        speciality: [...(map.get(String(u._id)) || [])],
-      }));
+      const multiSvcs = allSvcIds.size
+        ? await Service.find({
+            _id: { $in: [...allSvcIds] },
+            isActive: true,
+            allowMultipleChildren: true,
+          })
+            .select("_id")
+            .lean()
+        : [];
+      const multiSet = new Set(multiSvcs.map((s) => String(s._id)));
+
+      responseData = users.map((u) => {
+        const specs = [...(map.get(String(u._id)) || [])];
+        const multiIds = specs.filter((id) => multiSet.has(id));
+        return {
+          ...u,
+          speciality: specs,
+          allowMultipleChildren: multiIds.length > 0,
+          multiChildServiceIds: multiIds,
+        };
+      });
     }
 
     return res.status(200).json({

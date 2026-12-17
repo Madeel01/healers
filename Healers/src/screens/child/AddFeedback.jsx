@@ -80,7 +80,10 @@ export default function ChildAddFeedbackScreen({ navigation, route }) {
     (item) => item.id === specialtyId,
   );
   const resolvedAppointmentId = session?.appointmentId || "";
-  const resolvedChildId = session?.childId?._id || "";
+  const resolvedChildId =
+    typeof session?.childId === "string"
+      ? session.childId
+      : session?.childId?._id || "";
   const resolvedTherapistId = session?.therapistId?._id || "";
   const resolvedTherapistName = session?.therapistId?.fullName || "";
   const resolvedCategory = selectedSpecialty?.label || specialtyId || "";

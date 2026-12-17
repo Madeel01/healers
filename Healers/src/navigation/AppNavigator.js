@@ -93,6 +93,7 @@ import LeaveRequestScreen from '../screens/therapist/LeaveRequest';
 import ProgressTrackingScreen from '../screens/therapist/ProgressTracking';
 import QuarterlyReportsScreen from '../screens/therapist/QuarterlyReports';
 import TherapistDashboard from '../screens/therapist/TherapistDashboard';
+import TherapistProgramBuilderScreen from '../screens/therapist/TherapistProgramBuilder';
 import WeeklyVideoScreen from '../screens/therapist/WeeklyVideo';
 import { commonStyles } from '../styles/theme';
 import PermissionManagementScreen from '../screens/admin/PermissionManagementScreen';
@@ -162,6 +163,7 @@ const SCREEN_LAYOUTS = {
     LeaveRequest: { headerTitle: "Leave Request" },
     QuarterlyReports: { headerTitle: "Quarterly Reports" },
     ProgressTracking: { headerTitle: "Progress Tracking" },
+    TherapistProgramBuilder: { headerTitle: "Program Builder" },
     ChildMessages: { headerTitle: "Messages" },
     ChatDetails: { showFooter: false, showHeader: false, headerTitle: "Chat" },
     ChildProfile: { headerTitle: "Profile" },
@@ -237,6 +239,7 @@ const ACTIVE_TAB_ROUTES = {
     WeeklyVideo: "TherapistDashboard",
     QuarterlyReports: "AssignedChildren",
     ProgressTracking: "AssignedChildren",
+    TherapistProgramBuilder: "TherapistDashboard",
     LeaveRequest: "TherapistDashboard",
     TherapistComplaints: "TherapistDashboard",
     ComplaintDetails: "TherapistDashboard",
@@ -320,6 +323,7 @@ const THERAPIST_SCREENS = [
   ["LeaveRequest", LeaveRequestScreen],
   ["QuarterlyReports", QuarterlyReportsScreen],
   ["ProgressTracking", ProgressTrackingScreen],
+  ["TherapistProgramBuilder", TherapistProgramBuilderScreen],
   ["ChildMessages", MessagingScreen],
   ["ChatDetails", ChatDetailsScreen],
   ["ChildProfile", ChildProfileScreen],

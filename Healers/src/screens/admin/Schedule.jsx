@@ -159,6 +159,7 @@ const isSelectable = (s) => !s.isPast && SELECTABLE_TYPES.includes(s.type) && !i
 const toSelection = (s) => ({
   appointmentId: s.id,
   childId: s.children?.[0]?.childId || null,
+  scope: (s.children || []).length > 1 ? "all" : "single",
 });
 
 const Check = ({ checked, onPress }) => {
@@ -189,15 +190,20 @@ const SessionCard = memo(function SessionCard({
   const att = attendanceSummary(kids);
   const showAttendance = s.isPast && !isInactive(s);
 
-  const title = isCustom ? kids[0]?.fullName || "Child appointment" : s.batchName;
+  const isMulti = isCustom && kids.length > 1;
+  const title = isCustom
+    ? (kids.length > 1 ? kids.map((k) => k.fullName).join(", ") : kids[0]?.fullName || "Child appointment")
+    : s.batchName;
   const meta = isCustom
-    ? `Appointment with ${s.therapistName}`
+    ? (isMulti
+        ? `With ${s.therapistName} · ${kids.length} children`
+        : `Appointment with ${s.therapistName}`)
     : `with ${s.therapistName} · ${kids.length} ${kids.length === 1 ? "child" : "children"}`;
   
   let attLine = null;
   let attChip = null;
   if (showAttendance) {
-    if (isCustom) attChip = ATT[kids[0]?.attendance] || ATT.Pending;
+    if (isCustom && !isMulti) attChip = ATT[kids[0]?.attendance] || ATT.Pending;
     else attLine = `${att.present} attended · ${att.absent} absent${att.pending ? ` · ${att.pending} not marked` : ""}`;
   }
 
@@ -230,6 +236,13 @@ const SessionCard = memo(function SessionCard({
         </View>
 
         <View style={{ alignItems: "flex-end", gap: 4 }}>
+          {isMulti && (
+            <View style={[styles.chip, { backgroundColor: "#E0F2FE" }]}>
+              <Text numberOfLines={1} style={[styles.chipText, { color: "#0369A1" }]}>
+                {kids.length} Children
+              </Text>
+            </View>
+          )}
           {spec && (
                 <View style={[styles.chip, { backgroundColor: spec.bg }]}>
                   <Text numberOfLines={1} ellipsizeMode="tail" style={[styles.chipText, { color: spec.color }]}>
@@ -456,9 +469,7 @@ export default function ScheduleScreen({ navigation }) {
   }, [pickerOpen, pickerSearch]);
 
   const openPicker = () => {
-    setPickerSearch("");
-    setPickerItems([]);
-    setPickerOpen(true);
+    navigation.navigate("ChildCustomAppointment", {});
   };
 
   const pickChild = (c) => {
@@ -499,27 +510,47 @@ export default function ScheduleScreen({ navigation }) {
       },
     ]);
 
-  const cancelAppointment = (s) => {
-    const childId = s.children?.[0]?.childId;
-    if (!childId) return;
+  const cancelAppointment = (s, specificChild = null) => {
+    const kids = s.children || [];
+    const isWholeMulti = !specificChild && kids.length > 1;
+    const targetChildId = specificChild?.childId || kids[0]?.childId;
+    if (!targetChildId) return;
     confirmAction({
-      title: "Cancel appointment",
-      message: `Cancel the appointment on ${prettyFull(s.date)}? It stays in the list as cancelled.`,
-      confirmText: "Cancel appointment",
-      call: () => cancelChildCustomAppointment(childId, s.id),
-      success: "Appointment cancelled.",
+      title: specificChild
+        ? `Remove ${specificChild.fullName}`
+        : isWholeMulti
+          ? `Cancel session for all ${kids.length} children`
+          : "Cancel appointment",
+      message: specificChild
+        ? `Remove ${specificChild.fullName} from the shared session on ${prettyFull(s.date)}? Other children will remain scheduled.`
+        : isWholeMulti
+          ? `Cancel this shared session on ${prettyFull(s.date)} for ALL ${kids.length} children?`
+          : `Cancel the appointment on ${prettyFull(s.date)}? It stays in the list as cancelled.`,
+      confirmText: specificChild ? "Remove child" : "Cancel appointment",
+      call: () => cancelChildCustomAppointment(targetChildId, s.id, isWholeMulti ? "all" : "single"),
+      success: specificChild ? `${specificChild.fullName} removed from session.` : "Appointment cancelled.",
     });
   };
 
-  const deleteAppointment = (s) => {
-    const childId = s.children?.[0]?.childId;
-    if (!childId) return;
+  const deleteAppointment = (s, specificChild = null) => {
+    const kids = s.children || [];
+    const isWholeMulti = !specificChild && kids.length > 1;
+    const targetChildId = specificChild?.childId || kids[0]?.childId;
+    if (!targetChildId) return;
     confirmAction({
-      title: "Delete appointment",
-      message: `Permanently delete the appointment on ${prettyFull(s.date)}?`,
+      title: specificChild
+        ? `Delete ${specificChild.fullName}`
+        : isWholeMulti
+          ? `Delete session for all ${kids.length} children`
+          : "Delete appointment",
+      message: specificChild
+        ? `Permanently remove ${specificChild.fullName} from the session on ${prettyFull(s.date)}?`
+        : isWholeMulti
+          ? `Permanently delete this shared session on ${prettyFull(s.date)} for ALL ${kids.length} children?`
+          : `Permanently delete the appointment on ${prettyFull(s.date)}?`,
       confirmText: "Delete",
-      call: () => deleteChildCustomAppointment(childId, s.id),
-      success: "Appointment deleted.",
+      call: () => deleteChildCustomAppointment(targetChildId, s.id, isWholeMulti ? "all" : "single"),
+      success: specificChild ? `${specificChild.fullName} deleted from session.` : "Appointment deleted.",
     });
   };
   const bulkDelete = () => {
@@ -559,9 +590,20 @@ export default function ScheduleScreen({ navigation }) {
     );
   };
 
-  const postponeAppointment = (s) => {
+  const postponeAppointment = (s, specificChild = null) => {
+    const kids = s.children || [];
+    const scope = !specificChild && kids.length > 1 ? "all" : "single";
     setDetail(null);
-    setTimeout(() => setPostponeTarget(s), Platform.OS === "ios" ? 400 : 0);
+    setTimeout(
+      () =>
+        setPostponeTarget({
+          ...s,
+          _postponeScope: scope,
+          _postponeChildId: specificChild?.childId || kids[0]?.childId,
+          _postponeChildName: specificChild?.fullName || "",
+        }),
+      Platform.OS === "ios" ? 400 : 0
+    );
   };
   const changeScope = useCallback((id) => {
     setItems([]);
@@ -795,6 +837,13 @@ export default function ScheduleScreen({ navigation }) {
                       {TYPE_META[detail.sessionType]?.label || "Regular"}
                     </Text>
                   </View>
+                  {detail.type === "custom" && detailKids.length > 1 && (
+                    <View style={[styles.chip, { backgroundColor: "#E0F2FE" }]}>
+                      <Text style={[styles.chipText, { color: "#0369A1" }]}>
+                        Multi-Child ({detailKids.length})
+                      </Text>
+                    </View>
+                  )}
                 </View>
 
                 <View style={styles.detailRow}>
@@ -823,12 +872,41 @@ export default function ScheduleScreen({ navigation }) {
                             style={styles.avatar}
                             textStyle={styles.avatarText}
                           />
-                          <Text style={[styles.childName, { flex: 1 }]}>{c.fullName}</Text>
+                          <Text style={[styles.childName, { flex: 1 }]} numberOfLines={1}>{c.fullName}</Text>
                           {showChip && (
                             <View style={[styles.chip, { backgroundColor: a.bg }]}>
                               <Text style={[styles.chipText, { color: a.color }]}>
                                 {c.attendance === "Pending" ? "Not marked" : a.label}
                               </Text>
+                            </View>
+                          )}
+                          {detail.type === "custom" && detailKids.length > 1 && !detail.isPast && !isInactive(detail) && (
+                            <View style={styles.perChildActions}>
+                              {detail.canPostpone && (
+                                <TouchableOpacity
+                                  style={[styles.miniActBtn, { backgroundColor: "#F3E8FF" }]}
+                                  onPress={() => postponeAppointment(detail, c)}
+                                  disabled={acting}
+                                >
+                                  <Feather name="calendar" size={13} color="#7E22CE" />
+                                </TouchableOpacity>
+                              )}
+                              {detail.canCancel && (
+                                <TouchableOpacity
+                                  style={[styles.miniActBtn, { backgroundColor: "#FEF3C7" }]}
+                                  onPress={() => cancelAppointment(detail, c)}
+                                  disabled={acting}
+                                >
+                                  <Feather name="x-circle" size={13} color="#B45309" />
+                                </TouchableOpacity>
+                              )}
+                              <TouchableOpacity
+                                style={[styles.miniActBtn, { backgroundColor: "#FEE2E2" }]}
+                                onPress={() => deleteAppointment(detail, c)}
+                                disabled={acting}
+                              >
+                                <Feather name="trash-2" size={13} color="#DC2626" />
+                              </TouchableOpacity>
                             </View>
                           )}
                         </View>
@@ -845,21 +923,24 @@ export default function ScheduleScreen({ navigation }) {
                         {detail.canPostpone && (
                           <ActionRow
                             icon="calendar" bg="#F3E8FF" color="#7E22CE" disabled={acting}
-                            title="Postpone" sub="Choose a new date and available time"
+                            title={detailKids.length > 1 ? `Postpone All (${detailKids.length} children)` : "Postpone"}
+                            sub="Choose a new date and available time"
                             onPress={() => postponeAppointment(detail)}
                           />
                         )}
                         {detail.canCancel && (
                           <ActionRow
                             icon="x-circle" bg="#FEF3C7" color="#B45309" disabled={acting}
-                            title="Cancel appointment" sub="Keep it in history as cancelled"
+                            title={detailKids.length > 1 ? `Cancel All (${detailKids.length} children)` : "Cancel appointment"}
+                            sub="Keep it in history as cancelled"
                             onPress={() => cancelAppointment(detail)}
                           />
                         )}
                         {!detail.isPast && (
                           <ActionRow
                             icon="trash-2" bg="#FEE2E2" color="#DC2626" disabled={acting}
-                            title="Delete" sub="Remove this appointment completely"
+                            title={detailKids.length > 1 ? `Delete All (${detailKids.length} children)` : "Delete"}
+                            sub="Remove this appointment completely"
                             onPress={() => deleteAppointment(detail)}
                           />
                         )}
@@ -936,7 +1017,9 @@ export default function ScheduleScreen({ navigation }) {
       </Modal>
       <PostponeCustomModal
         visible={!!postponeTarget}
-        childId={postponeTarget?.children?.[0]?.childId}
+        childId={postponeTarget?._postponeChildId || postponeTarget?.children?.[0]?.childId}
+        scope={postponeTarget?._postponeScope || "single"}
+        childName={postponeTarget?._postponeChildName || ""}
         appointment={postponeTarget}
         onClose={() => setPostponeTarget(null)}
         onDone={() => {
@@ -1159,5 +1242,13 @@ const styles = StyleSheet.create({
     backgroundColor: "#DC2626", flexDirection: "row", alignItems: "center", gap: 3,
     elevation: 6, shadowColor: "#000", shadowOffset: { width: 0, height: 3 },
     shadowOpacity: 0.25, shadowRadius: 5,
+  },
+  perChildActions: { flexDirection: "row", alignItems: "center", gap: 6 },
+  miniActBtn: {
+    width: 28,
+    height: 28,
+    borderRadius: 8,
+    alignItems: "center",
+    justifyContent: "center",
   },
 });

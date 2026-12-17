@@ -63,7 +63,7 @@ export default function BackToAdminButton({ currentScreen }) {
       ],
     );
   };
-  const extraWidthScreens = ["ComplaintDetails","AddFeedback","ChildProfile","TherapistComplaints","ChildComplaints"];
+  const extraWidthScreens = ["ComplaintDetails","AddFeedback","ChildProfile","TherapistComplaints","ChildComplaints","AttendanceTracking"];
   return (
     <View
       style={[
