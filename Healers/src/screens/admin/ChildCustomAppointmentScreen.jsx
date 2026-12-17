@@ -3,7 +3,9 @@ import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
+  KeyboardAvoidingView,
   Modal,
+  Platform,
   ScrollView,
   StyleSheet,
   Text,
@@ -1737,89 +1739,94 @@ export default function ChildCustomAppointmentScreen({ navigation, route }) {
         animationType="slide"
         onRequestClose={() => setChildPickerOpen(false)}
       >
-        <View style={styles.overlay}>
-          <View style={[styles.sheet, { paddingBottom: 20 + insets.bottom }]}>
-            <View style={styles.sheetHeader}>
-              <View style={{ flex: 1 }}>
-                <Text style={styles.sheetTitle}>
-                  {isMultiAllowed ? "Select Children" : "Select Child"}
-                </Text>
-                <Text style={styles.hint}>
-                  {isMultiAllowed
-                    ? "This service supports multiple children in a single session."
-                    : "This service allows 1 child per session."}
-                </Text>
+        <KeyboardAvoidingView
+          style={{ flex: 1 }}
+          behavior={Platform.OS === "ios" ? "padding" : "padding"}
+        >
+          <View style={styles.overlay}>
+            <View style={[styles.sheet, { paddingBottom: 20 + insets.bottom }]}>
+              <View style={styles.sheetHeader}>
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.sheetTitle}>
+                    {isMultiAllowed ? "Select Children" : "Select Child"}
+                  </Text>
+                  <Text style={styles.hint}>
+                    {isMultiAllowed
+                      ? "This service supports multiple children in a single session."
+                      : "This service allows 1 child per session."}
+                  </Text>
+                </View>
+                <TouchableOpacity onPress={() => setChildPickerOpen(false)}>
+                  <Feather name="x" size={22} color="#64748B" />
+                </TouchableOpacity>
               </View>
-              <TouchableOpacity onPress={() => setChildPickerOpen(false)}>
-                <Feather name="x" size={22} color="#64748B" />
-              </TouchableOpacity>
+
+              <View style={[styles.searchBox, { marginTop: 8 }]}>
+                <Feather name="search" size={16} color="#94A3B8" />
+                <TextInput
+                  style={styles.searchInput}
+                  placeholder="Search child..."
+                  placeholderTextColor="#94A3B8"
+                  value={childSearch}
+                  onChangeText={setChildSearch}
+                />
+              </View>
+
+              {loadingChildren ? (
+                <ActivityIndicator color={colors.primary} style={{ marginVertical: 14 }} />
+              ) : displayedChildOptions.length === 0 ? (
+                <Text style={styles.muted}>No children found.</Text>
+              ) : (
+                <ScrollView style={{ maxHeight: 340 }} keyboardShouldPersistTaps="handled">
+                  {displayedChildOptions.map((c) => {
+                    const cid = String(c._id || c.id);
+                    const checked = selectedChildIds.includes(cid);
+                    return (
+                      <TouchableOpacity
+                        key={cid}
+                        style={[
+                          styles.therapistRow,
+                          checked && { borderColor: colors.primary, backgroundColor: "#EFF6FF" },
+                        ]}
+                        onPress={() => toggleChildOption(c)}
+                        activeOpacity={0.8}
+                      >
+                        {isMultiAllowed ? (
+                          <View style={[styles.checkboxBox, checked && styles.checkboxBoxOn]}>
+                            {checked && <Feather name="check" size={13} color="#FFFFFF" />}
+                          </View>
+                        ) : (
+                          <View style={[styles.radio, checked && styles.radioOn]}>
+                            {checked && <View style={styles.radioDot} />}
+                          </View>
+                        )}
+                        <Text style={styles.therapistName} numberOfLines={1}>
+                          {c.fullName || c.name}
+                        </Text>
+                        {checked && (
+                          <View style={[styles.chip, { backgroundColor: "#DBEAFE" }]}>
+                            <Text style={[styles.chipText, { color: "#1D4ED8" }]}>Selected</Text>
+                          </View>
+                        )}
+                      </TouchableOpacity>
+                    );
+                  })}
+                </ScrollView>
+              )}
+
+              {isMultiAllowed && (
+                <TouchableOpacity
+                  style={[styles.primaryBtn, { marginTop: 12 }]}
+                  onPress={() => setChildPickerOpen(false)}
+                >
+                  <Text style={styles.primaryText}>
+                    Done ({selectedChildren.length} selected)
+                  </Text>
+                </TouchableOpacity>
+              )}
             </View>
-
-            <View style={[styles.searchBox, { marginTop: 8 }]}>
-              <Feather name="search" size={16} color="#94A3B8" />
-              <TextInput
-                style={styles.searchInput}
-                placeholder="Search child..."
-                placeholderTextColor="#94A3B8"
-                value={childSearch}
-                onChangeText={setChildSearch}
-              />
-            </View>
-
-            {loadingChildren ? (
-              <ActivityIndicator color={colors.primary} style={{ marginVertical: 14 }} />
-            ) : displayedChildOptions.length === 0 ? (
-              <Text style={styles.muted}>No children found.</Text>
-            ) : (
-              <ScrollView style={{ maxHeight: 340 }} keyboardShouldPersistTaps="handled">
-                {displayedChildOptions.map((c) => {
-                  const cid = String(c._id || c.id);
-                  const checked = selectedChildIds.includes(cid);
-                  return (
-                    <TouchableOpacity
-                      key={cid}
-                      style={[
-                        styles.therapistRow,
-                        checked && { borderColor: colors.primary, backgroundColor: "#EFF6FF" },
-                      ]}
-                      onPress={() => toggleChildOption(c)}
-                      activeOpacity={0.8}
-                    >
-                      {isMultiAllowed ? (
-                        <View style={[styles.checkboxBox, checked && styles.checkboxBoxOn]}>
-                          {checked && <Feather name="check" size={13} color="#FFFFFF" />}
-                        </View>
-                      ) : (
-                        <View style={[styles.radio, checked && styles.radioOn]}>
-                          {checked && <View style={styles.radioDot} />}
-                        </View>
-                      )}
-                      <Text style={styles.therapistName} numberOfLines={1}>
-                        {c.fullName || c.name}
-                      </Text>
-                      {checked && (
-                        <View style={[styles.chip, { backgroundColor: "#DBEAFE" }]}>
-                          <Text style={[styles.chipText, { color: "#1D4ED8" }]}>Selected</Text>
-                        </View>
-                      )}
-                    </TouchableOpacity>
-                  );
-                })}
-              </ScrollView>
-            )}
-
-            {isMultiAllowed && (
-              <TouchableOpacity
-                style={[styles.primaryBtn, { marginTop: 12 }]}
-                onPress={() => setChildPickerOpen(false)}
-              >
-                <Text style={styles.primaryText}>
-                  Done ({selectedChildren.length} selected)
-                </Text>
-              </TouchableOpacity>
-            )}
           </View>
-        </View>
+        </KeyboardAvoidingView>
       </Modal>
     </View>
   );
