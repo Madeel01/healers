@@ -7,7 +7,7 @@
 //   window.location.hostname === "127.0.0.1"
 //     ? "http://localhost:5000/api"
 //     : "https://voicyz.ai/api");
-const API_BASE_URL = "http://localhost:5000/api";
+const API_BASE_URL = "https://voicyz.ai/api";
 const formatPKR = (amount) => {
   const num = Number(amount || 0);
   if (!Number.isFinite(num)) return "PKR 0";
@@ -305,6 +305,28 @@ document.addEventListener("DOMContentLoaded", () => {
     const refreshCaptchaBtn = document.getElementById("refresh-captcha-btn");
     const captchaInput = document.getElementById("captchaAnswer");
     const submitBtn = document.getElementById("book-submit-btn");
+    const isValidEmail = (val = "") => {
+      const s = String(val).trim().toLowerCase();
+      if (!s || s.includes("..")) return false;
+      return /^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*\.[a-zA-Z]{2,}$/.test(s);
+    };
+    const isValidPkPhone = (val = "") => /^(03\d{9}|\+923\d{9})$/.test(String(val).trim());
+    phoneInput?.addEventListener("input", () => {
+      let v = phoneInput.value.replace(/[^\d+]/g, "");
+      if (v.includes("+")) {
+        v = (v.startsWith("+") ? "+" : "") + v.replace(/\+/g, "");
+      }
+      if (v.startsWith("+92")) {
+        v = v.slice(0, 13);
+      } else if (v.startsWith("03")) {
+        v = v.slice(0, 11);
+      } else if (v.startsWith("+")) {
+        v = v.slice(0, 13);
+      } else {
+        v = v.slice(0, 11);
+      }
+      phoneInput.value = v;
+    });
 
     const nowRef = new Date();
     const todayKeyStr = getLocalTodayKey();
@@ -314,11 +336,26 @@ document.addEventListener("DOMContentLoaded", () => {
     const formatYMD = (y, m, d) =>
       `${y}-${String(m + 1).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
 
+    const positionCalendar = () => {
+      if (!calPopover || !calTriggerBtn || calPopover.hidden) return;
+      const triggerRect = calTriggerBtn.getBoundingClientRect();
+      const popHeight = calPopover.offsetHeight || 330;
+      const navbarHeight = document.querySelector(".navbar")?.offsetHeight || 80;
+      const spaceBelow = window.innerHeight - triggerRect.bottom;
+      const spaceAbove = triggerRect.top - navbarHeight;
+    
+      const openUp = spaceBelow < popHeight + 16 && spaceAbove > spaceBelow;
+      calPopover.classList.toggle("open-up", openUp);
+    };
+    
     const closeCalendar = () => {
-      if (calPopover) calPopover.hidden = true;
+      if (calPopover) {
+        calPopover.hidden = true;
+        calPopover.classList.remove("open-up");
+      }
       if (calTriggerBtn) calTriggerBtn.setAttribute("aria-expanded", "false");
     };
-
+    
     const setSelectedDate = (ymd) => {
       if (!dateInput) return;
       dateInput.value = ymd || "";
@@ -327,19 +364,38 @@ document.addEventListener("DOMContentLoaded", () => {
           calTriggerLabel.textContent = formatReadableDate(ymd);
           calTriggerLabel.classList.remove("calendar-trigger-placeholder");
         } else {
-          calTriggerLabel.textContent = "Choose consultation date";
+          calTriggerLabel.textContent = "Choose date";
           calTriggerLabel.classList.add("calendar-trigger-placeholder");
         }
       }
       renderCalendar();
       closeCalendar();
       if (ymd && durationSelect?.value) {
-        loadAvailableSlots();
+        loadAvailableSlots({ focusSlots: true });
       } else {
         resetSlotSelection();
         if (slotsWrapper) slotsWrapper.hidden = true;
       }
     };
+    
+    calTriggerBtn?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (!calPopover) return;
+      const willOpen = calPopover.hidden;
+      calPopover.hidden = !willOpen;
+      calTriggerBtn.setAttribute("aria-expanded", String(willOpen));
+      if (willOpen) {
+        renderCalendar();
+        positionCalendar();
+        calPopover.setAttribute("tabindex", "-1");
+        calPopover.focus({ preventScroll: true });
+        calPopover.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      } else {
+        calPopover.classList.remove("open-up");
+      }
+    });
+    
+    window.addEventListener("resize", positionCalendar);
 
     const renderCalendar = () => {
       if (!calDaysGrid || !calMonthLabel) return;
@@ -387,15 +443,6 @@ document.addEventListener("DOMContentLoaded", () => {
         calDaysGrid.appendChild(btn);
       }
     };
-
-    calTriggerBtn?.addEventListener("click", (e) => {
-      e.stopPropagation();
-      if (!calPopover) return;
-      const willOpen = calPopover.hidden;
-      calPopover.hidden = !willOpen;
-      calTriggerBtn.setAttribute("aria-expanded", String(willOpen));
-      if (willOpen) renderCalendar();
-    });
 
     calPrevBtn?.addEventListener("click", (e) => {
       e.stopPropagation();
@@ -501,25 +548,34 @@ document.addEventListener("DOMContentLoaded", () => {
       slotsGrid.innerHTML = `<div class="slots-empty ${isError ? "is-error" : ""}">${escapeHtml(msg)}</div>`;
     };
 
-    const loadAvailableSlots = async ({ silentAlert = false } = {}) => {
+    const loadAvailableSlots = async ({ silentAlert = false, focusSlots = false } = {}) => {
       const selectedDate = dateInput?.value || "";
       const selectedMinutes = Number(durationSelect?.value || 0);
       const selectedDept = deptSelect?.value || "";
-
+    
       resetSlotSelection();
-
+    
       if (!selectedDept || !selectedDate || !selectedMinutes) {
         if (slotsWrapper) slotsWrapper.hidden = true;
         return;
       }
-
+    
       const seq = ++slotFetchSeq;
-      if (slotsWrapper) slotsWrapper.hidden = false;
+      if (slotsWrapper) {
+        slotsWrapper.hidden = false;
+        if (focusSlots) {
+          slotsWrapper.setAttribute("tabindex", "-1");
+          slotsWrapper.scrollIntoView({ behavior: "smooth", block: "nearest" });
+          slotsWrapper.focus({ preventScroll: true });
+        }
+      }
       if (slotsMetaEl) slotsMetaEl.textContent = "Checking availability...";
       if (slotsGrid) {
         slotsGrid.innerHTML = `<div class="slots-loading">Loading available time slots...</div>`;
       }
-
+    
+      const typedEmail = (emailInput?.value || "").trim().toLowerCase();
+    
       try {
         const res = await fetch(`${API_BASE_URL}/public/consultation/slots`, {
           method: "POST",
@@ -529,7 +585,7 @@ document.addEventListener("DOMContentLoaded", () => {
             sessionMinutes: selectedMinutes,
             gapMinutes: 15,
             specialty: selectedDept,
-            email: (emailInput?.value || "").trim(),
+            email: isValidEmail(typedEmail) ? typedEmail : "",
           }),
         });
 
@@ -661,7 +717,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
     durationSelect?.addEventListener("change", () => {
       if (dateInput?.value && durationSelect.value) {
-        loadAvailableSlots();
+        loadAvailableSlots({ focusSlots: true });
       } else {
         resetSlotSelection();
         if (slotsWrapper) slotsWrapper.hidden = true;
@@ -694,17 +750,21 @@ document.addEventListener("DOMContentLoaded", () => {
         fullNameInput?.focus();
         return;
       }
-      if (!phone || !/^(\+?\d{10,15})$/.test(phone.replace(/[\s-]/g, ""))) {
-        showAlert({
+      if (!isValidPkPhone(phone)) {
+        await showAlert({
           icon: "warning",
           title: "Valid Phone Required",
-          text: "Please enter a valid phone / WhatsApp number (e.g. 03001234567 or +923001234567).",
+          text: "Enter 11 digits starting with 03 (e.g. 03001234567) or 13 characters starting with +92 (e.g. +923001234567).",
         });
         phoneInput?.focus();
         return;
       }
-      if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-        showAlert({ icon: "warning", title: "Valid Email Required", text: "Please enter a valid email address." });
+      if (!isValidEmail(email)) {
+        await showAlert({
+          icon: "warning",
+          title: "Valid Email Required",
+          text: "Please enter a valid email address (e.g. name@example.com).",
+        });
         emailInput?.focus();
         return;
       }
@@ -840,14 +900,22 @@ document.addEventListener("DOMContentLoaded", () => {
         inquiryForm.reset();
         if (dateInput) dateInput.value = "";
         if (calTriggerLabel) {
-          calTriggerLabel.textContent = "Choose consultation date";
+          calTriggerLabel.textContent = "Choose date";
           calTriggerLabel.classList.add("calendar-trigger-placeholder");
         }
+        calViewYear = nowRef.getFullYear();
+        calViewMonth = nowRef.getMonth();
+        renderCalendar();
         closeCalendar();
         resetSlotSelection();
         if (schedulePanel) schedulePanel.hidden = true;
         if (slotsWrapper) slotsWrapper.hidden = true;
         loadCaptcha();
+        // Return smoothly to original consultation form position
+        const contactSection = document.getElementById("contact");
+        if (contactSection) {
+          contactSection.scrollIntoView({ behavior: "smooth", block: "start" });
+        }
       } catch (err) {
         await showAlert({
           icon: "error",

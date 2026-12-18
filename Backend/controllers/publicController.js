@@ -8,6 +8,7 @@ const LeaveRequest = require("../models/LeaveRequest");
 const SystemSetting = require("../models/SystemSetting");
 const bcrypt = require("bcryptjs");
 const crypto = require("crypto");
+const jwt = require("jsonwebtoken");
 const { calcAge } = require("../utils/childDocuments");
 const sendEmail = require("../utils/sendEmail");
 const { sendNotifications } = require("../utils/notificationService");
@@ -1687,5 +1688,250 @@ exports.bookPublicConsultation = async (req, res) => {
       success: false,
       message: error.message || "Unable to complete booking right now. Please try again.",
     });
+  }
+};
+
+/* ==========================================================================
+   SECURE CHATBOT INTEGRATION ENDPOINTS (Additive, Authenticated, Family-Scoped)
+   ========================================================================== */
+
+const authenticateChatbotUser = async (req, res) => {
+  // 1. Optional server-to-server API key check (enforced whenever CHATBOT_API_KEY is configured)
+  const expectedApiKey = process.env.CHATBOT_API_KEY;
+  if (expectedApiKey && typeof expectedApiKey === "string" && expectedApiKey.trim()) {
+    const providedKey = String(req.headers["x-chatbot-api-key"] || "");
+    const a = Buffer.from(providedKey);
+    const b = Buffer.from(expectedApiKey.trim());
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+      res.status(401).json({ success: false, message: "Unauthorized chatbot client." });
+      return null;
+    }
+  }
+
+  // 2. Required Healers user Bearer JWT
+  const authHeader = String(req.headers.authorization || "");
+  if (!authHeader.startsWith("Bearer ")) {
+    res.status(401).json({ success: false, message: "Bearer token is required." });
+    return null;
+  }
+
+  let decoded;
+  try {
+    decoded = jwt.verify(authHeader.slice(7).trim(), process.env.JWT_SECRET);
+  } catch {
+    res.status(401).json({ success: false, message: "Invalid or expired token." });
+    return null;
+  }
+
+  const userId = decoded?.id || decoded?._id;
+  if (!userId || !mongoose.isValidObjectId(userId)) {
+    res.status(401).json({ success: false, message: "Invalid token subject." });
+    return null;
+  }
+
+  const user = await User.findOne({ _id: userId, isActive: true })
+    .select("_id fullName email phone role age gender fatherName fatherCnic isActive profileImage")
+    .lean();
+
+  if (!user) {
+    res.status(401).json({ success: false, message: "Account is inactive or unavailable." });
+    return null;
+  }
+
+  return user;
+};
+
+exports.getChatbotChildContext = async (req, res) => {
+  try {
+    const authUser = await authenticateChatbotUser(req, res);
+    if (!authUser) return;
+
+    const cleanCnic = typeof authUser.fatherCnic === "string" ? authUser.fatherCnic.trim() : "";
+    let linkedChildren = [];
+
+    if (cleanCnic) {
+      const familyDocs = await User.find({
+        fatherCnic: cleanCnic,
+        role: "Child",
+        isActive: true,
+      })
+        .select("_id fullName email phone role age gender fatherName isActive")
+        .sort({ fullName: 1 })
+        .lean();
+
+      linkedChildren = familyDocs.map((c) => ({
+        id: String(c._id),
+        fullName: c.fullName || "",
+        email: c.email || "",
+        phone: c.phone || "",
+        role: c.role || "Child",
+        age: c.age ?? null,
+        gender: c.gender ?? null,
+        fatherName: c.fatherName || "",
+        isActive: Boolean(c.isActive),
+      }));
+    } else if (authUser.role === "Child") {
+      linkedChildren = [
+        {
+          id: String(authUser._id),
+          fullName: authUser.fullName || "",
+          email: authUser.email || "",
+          phone: authUser.phone || "",
+          role: "Child",
+          age: authUser.age ?? null,
+          gender: authUser.gender ?? null,
+          fatherName: authUser.fatherName || "",
+          isActive: Boolean(authUser.isActive),
+        },
+      ];
+    }
+
+    const childIds = linkedChildren.map((c) => new mongoose.Types.ObjectId(c.id));
+    let assignedTherapists = [];
+    if (childIds.length) {
+      const assignments = await TherapistAssignment.find({ childId: { $in: childIds } })
+        .select("therapistId childId specialty")
+        .lean();
+      const tIds = [...new Set(assignments.map((a) => String(a.therapistId)).filter(Boolean))];
+      if (tIds.length) {
+        const therapists = await User.find({ _id: { $in: tIds }, role: "Therapist", isActive: true })
+          .select("_id fullName")
+          .lean();
+        const tMap = new Map(therapists.map((t) => [String(t._id), t.fullName]));
+        assignedTherapists = assignments
+          .filter((a) => tMap.has(String(a.therapistId)))
+          .map((a) => ({
+            therapistId: String(a.therapistId),
+            therapistName: tMap.get(String(a.therapistId)),
+            childId: String(a.childId),
+          }));
+      }
+    }
+
+    return res.status(200).json({
+      success: true,
+      data: {
+        user: {
+          id: String(authUser._id),
+          fullName: authUser.fullName || "",
+          email: authUser.email || "",
+          phone: authUser.phone || "",
+          role: authUser.role || "Child",
+          age: authUser.age ?? null,
+          gender: authUser.gender ?? null,
+          isActive: Boolean(authUser.isActive),
+          hasFatherCnic: Boolean(cleanCnic),
+        },
+        linkedChildren,
+        assignedTherapists,
+      },
+    });
+  } catch (error) {
+    console.error("getChatbotChildContext error:", error?.message || "internal_error");
+    return res.status(500).json({ success: false, message: "Unable to load child context." });
+  }
+};
+
+exports.getChatbotChildAppointments = async (req, res) => {
+  try {
+    const authUser = await authenticateChatbotUser(req, res);
+    if (!authUser) return;
+
+    const requestedChildId = typeof req.query.childId === "string" ? req.query.childId.trim() : "";
+    let targetChildId = String(authUser._id);
+
+    if (requestedChildId) {
+      if (!mongoose.isValidObjectId(requestedChildId)) {
+        return res.status(400).json({ success: false, message: "Invalid childId." });
+      }
+      if (requestedChildId !== String(authUser._id)) {
+        const cleanCnic = typeof authUser.fatherCnic === "string" ? authUser.fatherCnic.trim() : "";
+        if (!cleanCnic) {
+          return res.status(403).json({ success: false, message: "Not authorized to access this child." });
+        }
+        const sibling = await User.findOne({
+          _id: requestedChildId,
+          fatherCnic: cleanCnic,
+          role: "Child",
+          isActive: true,
+        })
+          .select("_id")
+          .lean();
+        if (!sibling) {
+          return res.status(403).json({ success: false, message: "Not authorized to access this child." });
+        }
+      }
+      targetChildId = requestedChildId;
+    }
+
+    const childObjId = new mongoose.Types.ObjectId(targetChildId);
+    const docs = await Scheduling.find({
+      "appointments.children.childId": childObjId,
+    })
+      .select("therapistId year month appointments")
+      .lean();
+
+    const therapistIds = [...new Set(docs.map((d) => String(d.therapistId)).filter(Boolean))];
+    const therapists = therapistIds.length
+      ? await User.find({ _id: { $in: therapistIds } }).select("_id fullName").lean()
+      : [];
+    const therapistMap = new Map(therapists.map((t) => [String(t._id), t.fullName || "Therapist"]));
+
+    const today = todayKey("Asia/Karachi");
+    const upcoming = [];
+    const previous = [];
+
+    for (const sched of docs) {
+      const therapistName = therapistMap.get(String(sched.therapistId)) || "Therapist";
+      for (const ap of sched.appointments || []) {
+        const childEntry = (ap.children || []).find((c) => String(c.childId) === targetChildId);
+        if (!childEntry) continue;
+
+        const apDate = ap.date ? dateKeyOf(ap.date) : "";
+        const item = {
+          id: String(ap._id),
+          therapistId: String(sched.therapistId),
+          doctor_name: therapistName,
+          appointment_date: apDate,
+          start_time: ap.startTime || "",
+          end_time: ap.endTime || "",
+          session_type: ap.sessionType || "regular",
+          status:
+            ap.sessionType === "cancel"
+              ? "cancelled"
+              : ap.session_status === "Completed"
+                ? "completed"
+                : "booked",
+          attendance_status: childEntry.attendance_status || "Pending",
+          fee: childEntry.fee ?? ap.fee ?? null,
+          source: "healers",
+        };
+
+        if (apDate >= today && item.status !== "cancelled" && item.status !== "completed") {
+          upcoming.push(item);
+        } else {
+          previous.push(item);
+        }
+      }
+    }
+
+    upcoming.sort((a, b) =>
+      `${a.appointment_date} ${a.start_time}`.localeCompare(`${b.appointment_date} ${b.start_time}`)
+    );
+    previous.sort((a, b) =>
+      `${b.appointment_date} ${b.start_time}`.localeCompare(`${a.appointment_date} ${a.start_time}`)
+    );
+
+    return res.status(200).json({
+      success: true,
+      data: {
+        childId: targetChildId,
+        upcoming: upcoming.slice(0, 50),
+        previous: previous.slice(0, 50),
+      },
+    });
+  } catch (error) {
+    console.error("getChatbotChildAppointments error:", error?.message || "internal_error");
+    return res.status(500).json({ success: false, message: "Unable to load child appointments." });
   }
 };

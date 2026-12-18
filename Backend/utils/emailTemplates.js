@@ -17,6 +17,37 @@ const formatCurrencyPKR = (value = 0) => {
   })}`;
 };
 
+const pad2 = (n) => String(n).padStart(2, "0");
+
+const format12Hour = (hhmm = "") => {
+  const [hStr, mStr] = String(hhmm).split(":");
+  const h = Number(hStr);
+  const m = Number(mStr);
+  if (Number.isNaN(h) || Number.isNaN(m)) return hhmm;
+  const suffix = h >= 12 ? "PM" : "AM";
+  const h12 = h % 12 === 0 ? 12 : h % 12;
+  return `${pad2(h12)}:${pad2(m)} ${suffix}`;
+};
+
+const formatDateFriendly = (dateKeyStr = "") => {
+  const d = new Date(`${String(dateKeyStr).slice(0, 10)}T00:00:00Z`);
+  if (Number.isNaN(d.getTime())) return String(dateKeyStr || "");
+  return d.toLocaleDateString("en-GB", {
+    weekday: "short",
+    day: "2-digit",
+    month: "short",
+    year: "numeric",
+    timeZone: "UTC",
+  });
+};
+
+const durationBetween = (startTime = "00:00", endTime = "00:00") => {
+  const [sh, sm] = String(startTime).split(":").map(Number);
+  const [eh, em] = String(endTime).split(":").map(Number);
+  const diff = (eh || 0) * 60 + (em || 0) - ((sh || 0) * 60 + (sm || 0));
+  return diff > 0 ? diff : 60;
+};
+
 const DEFAULT_CLINIC = {
   clinicName: "Healers Institution",
   address: "House 138 Street 7, Sector-A, Shah Mansoor, Swabi, KPK Pakistan",
@@ -31,31 +62,48 @@ const wrapBrandedEmail = ({ badge, heading, subheading, bodyHtml, clinic = {} })
     phone: clinic.phone || DEFAULT_CLINIC.phone,
     email: clinic.email || DEFAULT_CLINIC.email,
   };
+  const logoSrc = (process.env.EMAIL_LOGO_URL || "").trim() || "cid:healers-logo";
 
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="x-apple-disable-message-reformatting" />
   <title>${escapeHtml(heading)}</title>
+  <style type="text/css">
+    body, table, td, p, a { -webkit-text-size-adjust: 100%; -ms-text-size-adjust: 100%; }
+    table, td { mso-table-lspace: 0pt; mso-table-rspace: 0pt; }
+    img { -ms-interpolation-mode: bicubic; border: 0; height: auto; line-height: 100%; outline: none; text-decoration: none; }
+    @media only screen and (max-width: 600px) {
+      .email-outer { padding: 8px 6px !important; }
+      .email-card { width: 100% !important; max-width: 100% !important; border-radius: 12px !important; }
+      .email-header { padding: 20px 16px !important; }
+      .email-body { padding: 20px 16px !important; font-size: 14px !important; }
+      .email-footer { padding: 16px !important; }
+      .summary-pad { padding: 13px 14px !important; }
+      .slot-th, .slot-td { padding: 8px 6px !important; font-size: 12px !important; }
+      .email-h1 { font-size: 19px !important; }
+    }
+  </style>
 </head>
-<body style="margin:0;padding:0;background-color:#F1F5F9;font-family:'Segoe UI',Arial,Helvetica,sans-serif;color:#1E293B;">
-  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background-color:#F1F5F9;padding:28px 12px;">
+<body style="margin:0;padding:0;width:100%;background-color:#F1F5F9;font-family:'Segoe UI',Arial,Helvetica,sans-serif;color:#1E293B;">
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="width:100%;background-color:#F1F5F9;">
     <tr>
-      <td align="center">
-        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:620px;background-color:#FFFFFF;border-radius:16px;overflow:hidden;border:1px solid #DCE7F0;box-shadow:0 8px 24px rgba(0,59,102,0.08);">
+      <td align="center" class="email-outer" style="padding:20px 10px;">
+        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" class="email-card" style="width:100%;max-width:600px;background-color:#FFFFFF;border-radius:14px;overflow:hidden;border:1px solid #DCE7F0;">
           <!-- Header -->
           <tr>
-            <td style="background:linear-gradient(135deg,#003B66 0%,#005086 60%,#006B58 100%);padding:26px 30px;color:#FFFFFF;">
-              <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin-bottom:14px;">
+            <td class="email-header" style="background-color:#005086;background-image:linear-gradient(135deg,#003B66 0%,#005086 60%,#006B58 100%);padding:24px 24px;color:#FFFFFF;">
+              <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="margin-bottom:12px;">
                 <tr>
-                  <td width="54" valign="middle" style="padding-right:12px;">
-                    <div style="width:48px;height:48px;border-radius:12px;background-color:#FFFFFF;padding:4px;box-sizing:border-box;text-align:center;">
-                      <img src="cid:healers-logo" alt="${escapeHtml(c.clinicName)}" width="40" height="40" style="display:block;width:40px;height:40px;object-fit:contain;border:0;outline:none;" />
+                  <td width="52" valign="middle" style="padding-right:12px;">
+                    <div style="width:46px;height:46px;border-radius:11px;background-color:#FFFFFF;padding:4px;box-sizing:border-box;text-align:center;">
+                      <img src="${escapeHtml(logoSrc)}" alt="Healers" width="38" height="38" style="display:block;width:38px;height:38px;object-fit:contain;border:0;" />
                     </div>
                   </td>
                   <td valign="middle">
-                    <div style="font-size:13px;font-weight:800;letter-spacing:0.08em;text-transform:uppercase;color:#FFFFFF;line-height:1.2;">
+                    <div style="font-size:13px;font-weight:800;letter-spacing:0.06em;text-transform:uppercase;color:#FFFFFF;line-height:1.25;">
                       ${escapeHtml(c.clinicName)}
                     </div>
                     <div style="font-size:11.5px;font-weight:600;color:#8BF6D9;margin-top:2px;">
@@ -64,31 +112,34 @@ const wrapBrandedEmail = ({ badge, heading, subheading, bodyHtml, clinic = {} })
                   </td>
                 </tr>
               </table>
-              <div style="display:inline-block;background:rgba(139,246,217,0.18);border:1px solid rgba(139,246,217,0.4);color:#8BF6D9;font-size:11px;font-weight:700;padding:4px 12px;border-radius:999px;margin-bottom:10px;">
+              <div style="display:inline-block;background-color:rgba(139,246,217,0.18);border:1px solid rgba(139,246,217,0.45);color:#8BF6D9;font-size:11px;font-weight:700;padding:4px 12px;border-radius:999px;margin-bottom:10px;">
                 ${escapeHtml(badge)}
               </div>
-              <h1 style="margin:0;font-size:21px;line-height:1.3;font-weight:700;color:#FFFFFF;">
+              <h1 class="email-h1" style="margin:0;font-size:21px;line-height:1.3;font-weight:700;color:#FFFFFF;">
                 ${escapeHtml(heading)}
               </h1>
-              ${subheading ? `<p style="margin:8px 0 0;font-size:13.5px;line-height:1.5;color:rgba(255,255,255,0.88);">${escapeHtml(subheading)}</p>` : ""}
+              ${subheading ? `<p style="margin:6px 0 0;font-size:13px;line-height:1.45;color:#E2F1FA;">${escapeHtml(subheading)}</p>` : ""}
             </td>
           </tr>
 
           <!-- Body -->
           <tr>
-            <td style="padding:28px 30px;font-size:14.5px;line-height:1.65;color:#334155;">
+            <td class="email-body" style="padding:24px 24px;font-size:14.5px;line-height:1.6;color:#334155;">
               ${bodyHtml}
             </td>
           </tr>
 
           <!-- Footer -->
           <tr>
-            <td style="background-color:#F8FAFC;border-top:1px solid #E2E8F0;padding:20px 30px;font-size:12.5px;line-height:1.6;color:#64748B;">
+            <td class="email-footer" style="background-color:#F8FAFC;border-top:1px solid #E2E8F0;padding:18px 24px;font-size:12.5px;line-height:1.6;color:#64748B;">
               <div style="font-weight:700;color:#003B66;margin-bottom:4px;">${escapeHtml(c.clinicName)}</div>
               <div>${escapeHtml(c.address)}</div>
-              <div>Phone / WhatsApp: <strong style="color:#0F172A;">${escapeHtml(c.phone)}</strong> &nbsp;|&nbsp; Email: <strong style="color:#0F172A;">${escapeHtml(c.email)}</strong></div>
-              <div style="margin-top:10px;font-size:11.5px;color:#94A3B8;">
-                This is an automated message from ${escapeHtml(c.clinicName)}. Please do not reply directly if no response is needed, or contact our front desk for rescheduling support.
+              <div style="word-break:break-word;">
+                Phone / WhatsApp: <strong style="color:#0F172A;">${escapeHtml(c.phone)}</strong> &nbsp;|&nbsp;
+                Email: <strong style="color:#0F172A;">${escapeHtml(c.email)}</strong>
+              </div>
+              <div style="margin-top:8px;font-size:11.5px;color:#64748B;">
+                Need to reschedule or have a question? Reply to this email or contact our front desk during clinic hours (Mon – Fri, 8:00 AM – 6:00 PM PKT).
               </div>
             </td>
           </tr>
@@ -118,42 +169,28 @@ const buildOneHourReminderEmail = ({
     : `This is a gentle reminder that your child's upcoming session at <strong>Healers Institution</strong> begins in <strong>1 hour</strong>. We look forward to welcoming you at our campus.`;
 
   const tipBox = isTherapist
-    ? `Please ensure attendance is marked once the session starts and share session feedback in the Healers App afterward.`
+    ? `Please remember to mark attendance once the session starts and share session feedback in the Healers App afterward.`
     : `We kindly recommend arriving <strong>10 minutes early</strong> so your child has a calm and comfortable transition into the session.`;
 
   const bodyHtml = `
-    <p style="margin:0 0 14px;">Dear <strong>${escapeHtml(greetingName)}</strong>,</p>
-    <p style="margin:0 0 20px;">${intro}</p>
+    <p style="margin:0 0 12px;">Dear <strong>${escapeHtml(greetingName)}</strong>,</p>
+    <p style="margin:0 0 18px;">${intro}</p>
 
-    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background-color:#F4F9FD;border:1px solid #D3E6F4;border-radius:12px;margin-bottom:20px;">
+    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="background-color:#F4F9FD;border:1px solid #D3E6F4;border-radius:12px;margin-bottom:18px;">
       <tr>
-        <td style="padding:18px 20px;">
-          <div style="font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:0.06em;color:#005086;margin-bottom:12px;">
+        <td class="summary-pad" style="padding:16px 18px;">
+          <div style="font-size:11.5px;font-weight:700;text-transform:uppercase;letter-spacing:0.06em;color:#005086;margin-bottom:10px;">
             Upcoming Session Details
           </div>
-          <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="font-size:14px;">
-            <tr>
-              <td style="padding:5px 0;color:#64748B;width:130px;">${escapeHtml(otherPartyLabel)}:</td>
-              <td style="padding:5px 0;font-weight:700;color:#0F172A;">${escapeHtml(otherPartyName)}</td>
-            </tr>
-            <tr>
-              <td style="padding:5px 0;color:#64748B;">Date:</td>
-              <td style="padding:5px 0;font-weight:600;color:#0F172A;">${escapeHtml(dateLabel)}</td>
-            </tr>
-            <tr>
-              <td style="padding:5px 0;color:#64748B;">Time:</td>
-              <td style="padding:5px 0;font-weight:700;color:#006B58;">${escapeHtml(timeRange)} (${Number(durationMinutes) || 60} mins)</td>
-            </tr>
-            <tr>
-              <td style="padding:5px 0;color:#64748B;">Location:</td>
-              <td style="padding:5px 0;color:#0F172A;">${escapeHtml(clinic.address || DEFAULT_CLINIC.address)}</td>
-            </tr>
-          </table>
+          <p style="margin:4px 0;font-size:13.5px;"><strong>${escapeHtml(otherPartyLabel)}:</strong> ${escapeHtml(otherPartyName)}</p>
+          <p style="margin:4px 0;font-size:13.5px;"><strong>Date:</strong> ${escapeHtml(dateLabel)}</p>
+          <p style="margin:4px 0;font-size:13.5px;"><strong>Time:</strong> <span style="color:#006B58;font-weight:700;">${escapeHtml(timeRange)} (${Number(durationMinutes) || 60} mins)</span></p>
+          <p style="margin:4px 0;font-size:13.5px;"><strong>Location:</strong> ${escapeHtml(clinic.address || DEFAULT_CLINIC.address)}</p>
         </td>
       </tr>
     </table>
 
-    <div style="background-color:#ECFDF5;border-left:4px solid #006B58;border-radius:0 10px 10px 0;padding:13px 16px;font-size:13.5px;color:#065F46;margin-bottom:18px;">
+    <div style="background-color:#ECFDF5;border-left:4px solid #006B58;border-radius:0 10px 10px 0;padding:12px 14px;font-size:13px;color:#065F46;margin-bottom:18px;">
       ${tipBox}
     </div>
 
@@ -187,7 +224,7 @@ const buildWebsiteBookingEmail = ({
   totalFee = 0,
   isNewAccount = false,
   generatedPassword = "",
-  formatDateFn = (d) => d,
+  formatDateFn = formatDateFriendly,
   clinic = {},
 }) => {
   const isChild = recipientRole === "child";
@@ -198,9 +235,9 @@ const buildWebsiteBookingEmail = ({
     .map(
       (b) => `
       <tr>
-        <td style="padding:10px 12px;border-bottom:1px solid #E2E8F0;color:#0F172A;font-weight:600;">${escapeHtml(formatDateFn(b.date))}</td>
-        <td style="padding:10px 12px;border-bottom:1px solid #E2E8F0;color:#334155;">${escapeHtml(b.label || `${b.startTime} - ${b.endTime}`)} (${Number(b.sessionMinutes || 60)} min)</td>
-        <td style="padding:10px 12px;border-bottom:1px solid #E2E8F0;color:#005086;font-weight:700;text-align:right;">${escapeHtml(formatCurrencyPKR(b.fee))}</td>
+        <td class="slot-td" style="padding:10px 10px;border-bottom:1px solid #E2E8F0;color:#0F172A;font-weight:600;vertical-align:top;">${escapeHtml(formatDateFn(b.date))}</td>
+        <td class="slot-td" style="padding:10px 10px;border-bottom:1px solid #E2E8F0;color:#334155;vertical-align:top;">${escapeHtml(b.label || `${b.startTime} - ${b.endTime}`)}<br/><span style="font-size:11.5px;color:#64748B;">${Number(b.sessionMinutes || 60)} min</span></td>
+        <td class="slot-td" style="padding:10px 10px;border-bottom:1px solid #E2E8F0;color:#005086;font-weight:700;text-align:right;white-space:nowrap;vertical-align:top;">${escapeHtml(formatCurrencyPKR(b.fee))}</td>
       </tr>`
     )
     .join("");
@@ -228,7 +265,7 @@ const buildWebsiteBookingEmail = ({
       : `Hello <strong>${escapeHtml(recipientName || "Admin")}</strong>,`;
 
   const intro = isChild
-    ? `Thank you for scheduling your consultation with <strong>Healers Institution</strong>. Your appointment has been confirmed in our clinic schedule.`
+    ? `Thank you for scheduling your consultation with <strong>Healers Institution</strong>. Your appointment is confirmed in our clinic schedule.`
     : isTherapist
       ? `A new consultation session has been booked for you through the <strong>Healers Institution Website</strong>. Please review the details below.`
       : `A new consultation has been booked through the <strong>Healers Institution Website</strong> (${
@@ -240,50 +277,52 @@ const buildWebsiteBookingEmail = ({
   const credentialsBlock =
     isChild && isNewAccount && generatedPassword
       ? `
-      <div style="background-color:#EFF6FF;border:1px solid #BFDBFE;border-radius:12px;padding:16px 18px;margin:20px 0;">
-        <div style="font-size:13px;font-weight:700;color:#005086;margin-bottom:8px;">
-          Your Healers Mobile App Account
-        </div>
-        <p style="margin:0 0 8px;font-size:13.5px;color:#334155;">
-          We created a personal family account for you so you can view schedules, feedback, and reports on the Healers App:
-        </p>
-        <p style="margin:4px 0;font-size:13.5px;"><strong>Email:</strong> ${escapeHtml(childEmail)}</p>
-        <p style="margin:4px 0;font-size:13.5px;"><strong>Temporary Password:</strong> <code style="background:#FFFFFF;border:1px solid #CBD5E1;padding:2px 8px;border-radius:6px;font-weight:700;color:#003B66;">${escapeHtml(generatedPassword)}</code></p>
-        <p style="margin:8px 0 0;font-size:12px;color:#64748B;">For your security, please update your password after signing in.</p>
-      </div>`
+      <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="background-color:#EFF6FF;border:1px solid #BFDBFE;border-radius:12px;margin:18px 0;">
+        <tr>
+          <td class="summary-pad" style="padding:14px 16px;">
+            <div style="font-size:13px;font-weight:700;color:#005086;margin-bottom:6px;">
+              Your Healers Mobile App Account
+            </div>
+            <p style="margin:0 0 8px;font-size:13px;color:#334155;">
+              Your family account is ready so you can track schedules, feedback, and reports on the Healers App:
+            </p>
+            <p style="margin:4px 0;font-size:13px;word-break:break-word;"><strong>Email:</strong> ${escapeHtml(childEmail)}</p>
+            <p style="margin:4px 0;font-size:13px;"><strong>Password:</strong> <code style="background:#FFFFFF;border:1px solid #CBD5E1;padding:2px 8px;border-radius:6px;font-weight:700;color:#003B66;">${escapeHtml(generatedPassword)}</code></p>
+            <p style="margin:8px 0 0;font-size:12px;color:#64748B;">You can update your password anytime after signing in.</p>
+          </td>
+        </tr>
+      </table>`
       : "";
 
-  const accountStatusPill = isAdmin
-    ? `<span style="display:inline-block;padding:2px 10px;border-radius:999px;font-size:11.5px;font-weight:700;background:${isNewAccount ? "#DCFCE7" : "#E0F2FE"};color:${isNewAccount ? "#15803D" : "#0369A1"};">${isNewAccount ? "New Child Account Created" : "Existing Child Account"}</span>`
+  const accountStatusRow = isAdmin
+    ? `<p style="margin:0 0 8px;"><span style="display:inline-block;padding:2px 10px;border-radius:999px;font-size:11px;font-weight:700;background:${isNewAccount ? "#DCFCE7" : "#E0F2FE"};color:${isNewAccount ? "#15803D" : "#0369A1"};">${isNewAccount ? "New Child Account Created" : "Existing Child Account"}</span></p>`
     : "";
 
   const bodyHtml = `
     <p style="margin:0 0 12px;">${greeting}</p>
     <p style="margin:0 0 18px;">${intro}</p>
 
-    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background-color:#F8FAFC;border:1px solid #E2E8F0;border-radius:12px;margin-bottom:18px;">
+    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="background-color:#F8FAFC;border:1px solid #E2E8F0;border-radius:12px;margin-bottom:16px;">
       <tr>
-        <td style="padding:16px 18px;font-size:13.5px;">
-          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
-            <span style="font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:0.06em;color:#005086;">Consultation Summary</span>
-            ${accountStatusPill}
-          </div>
+        <td class="summary-pad" style="padding:15px 16px;font-size:13.5px;">
+          <div style="font-size:11.5px;font-weight:700;text-transform:uppercase;letter-spacing:0.06em;color:#005086;margin-bottom:8px;">Consultation Summary</div>
+          ${accountStatusRow}
           <p style="margin:4px 0;"><strong>Client / Child Name:</strong> ${escapeHtml(childName)}</p>
           <p style="margin:4px 0;"><strong>Specialist:</strong> ${escapeHtml(therapistName)}</p>
           <p style="margin:4px 0;"><strong>Primary Therapy Interest:</strong> ${escapeHtml(primaryTherapy)}</p>
           <p style="margin:4px 0;"><strong>Phone / WhatsApp:</strong> ${escapeHtml(childPhone)}</p>
-          <p style="margin:4px 0;"><strong>Email:</strong> ${escapeHtml(childEmail)}</p>
+          <p style="margin:4px 0;word-break:break-word;overflow-wrap:anywhere;"><strong>Email:</strong> ${escapeHtml(childEmail)}</p>
           ${notes ? `<p style="margin:8px 0 0;padding-top:8px;border-top:1px dashed #CBD5E1;"><strong>Notes:</strong> ${escapeHtml(notes)}</p>` : ""}
         </td>
       </tr>
     </table>
 
-    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="border:1px solid #E2E8F0;border-radius:10px;overflow:hidden;margin-bottom:14px;font-size:13.5px;">
+    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="width:100%;border-collapse:collapse;border:1px solid #E2E8F0;border-radius:10px;overflow:hidden;margin-bottom:14px;font-size:13px;">
       <thead>
         <tr style="background-color:#005086;color:#FFFFFF;text-align:left;">
-          <th style="padding:10px 12px;">Date</th>
-          <th style="padding:10px 12px;">Time Slot</th>
-          <th style="padding:10px 12px;text-align:right;">Fee</th>
+          <th class="slot-th" style="padding:9px 10px;">Date</th>
+          <th class="slot-th" style="padding:9px 10px;">Time Slot</th>
+          <th class="slot-th" style="padding:9px 10px;text-align:right;white-space:nowrap;">Fee</th>
         </tr>
       </thead>
       <tbody>
@@ -291,21 +330,21 @@ const buildWebsiteBookingEmail = ({
       </tbody>
     </table>
 
-    <div style="text-align:right;font-size:15.5px;font-weight:700;color:#003B66;margin-bottom:18px;">
-      Total Session Fee: <span style="color:#006B58;">${escapeHtml(formatCurrencyPKR(totalFee))}</span>
+    <div style="text-align:right;font-size:15px;font-weight:700;color:#003B66;margin-bottom:16px;">
+      Total Session Fee: <span style="color:#006B58;white-space:nowrap;">${escapeHtml(formatCurrencyPKR(totalFee))}</span>
     </div>
 
     ${credentialsBlock}
 
     ${
       isChild
-        ? `<div style="background-color:#ECFDF5;border-left:4px solid #006B58;border-radius:0 10px 10px 0;padding:12px 16px;font-size:13px;color:#065F46;margin-bottom:18px;">
-            Please arrive <strong>10 minutes before</strong> your scheduled slot. You will also receive an automatic reminder <strong>1 hour before</strong> your session.
+        ? `<div style="background-color:#ECFDF5;border-left:4px solid #006B58;border-radius:0 10px 10px 0;padding:12px 14px;font-size:13px;color:#065F46;margin-bottom:18px;">
+            Please arrive <strong>10 minutes before</strong> your scheduled slot. You will also receive a reminder <strong>1 hour before</strong> your session.
           </div>`
         : ""
     }
 
-    <p style="margin:0;">Best regards,<br/><strong style="color:#003B66;">Healers Institution Team</strong></p>
+    <p style="margin:0;">Warm regards,<br/><strong style="color:#003B66;">Healers Institution Team</strong></p>
   `;
 
   const subject = isChild
@@ -326,37 +365,6 @@ const buildWebsiteBookingEmail = ({
       clinic,
     }),
   };
-};
-
-const pad2 = (n) => String(n).padStart(2, "0");
-
-const format12Hour = (hhmm = "") => {
-  const [hStr, mStr] = String(hhmm).split(":");
-  const h = Number(hStr);
-  const m = Number(mStr);
-  if (Number.isNaN(h) || Number.isNaN(m)) return hhmm;
-  const suffix = h >= 12 ? "PM" : "AM";
-  const h12 = h % 12 === 0 ? 12 : h % 12;
-  return `${pad2(h12)}:${pad2(m)} ${suffix}`;
-};
-
-const formatDateFriendly = (dateKeyStr = "") => {
-  const d = new Date(`${String(dateKeyStr).slice(0, 10)}T00:00:00Z`);
-  if (Number.isNaN(d.getTime())) return String(dateKeyStr || "");
-  return d.toLocaleDateString("en-GB", {
-    weekday: "short",
-    day: "2-digit",
-    month: "short",
-    year: "numeric",
-    timeZone: "UTC",
-  });
-};
-
-const durationBetween = (startTime = "00:00", endTime = "00:00") => {
-  const [sh, sm] = String(startTime).split(":").map(Number);
-  const [eh, em] = String(endTime).split(":").map(Number);
-  const diff = (eh || 0) * 60 + (em || 0) - ((sh || 0) * 60 + (sm || 0));
-  return diff > 0 ? diff : 60;
 };
 
 const buildAdminScheduledSessionEmail = ({
@@ -380,9 +388,9 @@ const buildAdminScheduledSessionEmail = ({
       const mins = durationBetween(s.startTime, s.endTime);
       return `
         <tr>
-          <td style="padding:10px 12px;border-bottom:1px solid #E2E8F0;color:#0F172A;font-weight:600;">${escapeHtml(formatDateFriendly(s.date))}</td>
-          <td style="padding:10px 12px;border-bottom:1px solid #E2E8F0;color:#006B58;font-weight:600;">${escapeHtml(timeRange)}</td>
-          <td style="padding:10px 12px;border-bottom:1px solid #E2E8F0;color:#475569;text-align:right;">${mins} min</td>
+          <td class="slot-td" style="padding:9px 10px;border-bottom:1px solid #E2E8F0;color:#0F172A;font-weight:600;vertical-align:top;">${escapeHtml(formatDateFriendly(s.date))}</td>
+          <td class="slot-td" style="padding:9px 10px;border-bottom:1px solid #E2E8F0;color:#006B58;font-weight:600;vertical-align:top;">${escapeHtml(timeRange)}</td>
+          <td class="slot-td" style="padding:9px 10px;border-bottom:1px solid #E2E8F0;color:#475569;text-align:right;white-space:nowrap;vertical-align:top;">${mins} min</td>
         </tr>`;
     })
     .join("");
@@ -395,9 +403,9 @@ const buildAdminScheduledSessionEmail = ({
     <p style="margin:0 0 12px;">Dear <strong>${escapeHtml(greetingName)}</strong>,</p>
     <p style="margin:0 0 18px;">${intro}</p>
 
-    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background-color:#F4F9FD;border:1px solid #D3E6F4;border-radius:12px;margin-bottom:18px;">
+    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="background-color:#F4F9FD;border:1px solid #D3E6F4;border-radius:12px;margin-bottom:16px;">
       <tr>
-        <td style="padding:14px 18px;font-size:14px;">
+        <td class="summary-pad" style="padding:14px 16px;font-size:13.5px;">
           <p style="margin:4px 0;"><strong>${escapeHtml(otherPartyLabel)}:</strong> ${escapeHtml(otherPartyName)}</p>
           <p style="margin:4px 0;"><strong>Total Scheduled:</strong> ${totalCount} ${totalCount === 1 ? "Session" : "Sessions"}</p>
           <p style="margin:4px 0;"><strong>Location:</strong> ${escapeHtml(clinic.address || DEFAULT_CLINIC.address)}</p>
@@ -405,12 +413,12 @@ const buildAdminScheduledSessionEmail = ({
       </tr>
     </table>
 
-    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="border:1px solid #E2E8F0;border-radius:10px;overflow:hidden;margin-bottom:14px;font-size:13.5px;">
+    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="width:100%;border-collapse:collapse;border:1px solid #E2E8F0;border-radius:10px;overflow:hidden;margin-bottom:14px;font-size:13px;">
       <thead>
         <tr style="background-color:#005086;color:#FFFFFF;text-align:left;">
-          <th style="padding:10px 12px;">Date</th>
-          <th style="padding:10px 12px;">Time Slot</th>
-          <th style="padding:10px 12px;text-align:right;">Duration</th>
+          <th class="slot-th" style="padding:9px 10px;">Date</th>
+          <th class="slot-th" style="padding:9px 10px;">Time Slot</th>
+          <th class="slot-th" style="padding:9px 10px;text-align:right;white-space:nowrap;">Duration</th>
         </tr>
       </thead>
       <tbody>
@@ -424,7 +432,7 @@ const buildAdminScheduledSessionEmail = ({
         : ""
     }
 
-    <div style="background-color:#ECFDF5;border-left:4px solid #006B58;border-radius:0 10px 10px 0;padding:12px 16px;font-size:13px;color:#065F46;margin-bottom:18px;">
+    <div style="background-color:#ECFDF5;border-left:4px solid #006B58;border-radius:0 10px 10px 0;padding:12px 14px;font-size:13px;color:#065F46;margin-bottom:18px;">
       ${
         isTherapist
           ? "You will also receive an automatic reminder 1 hour before each session. Check your Healers App for child goals and notes."

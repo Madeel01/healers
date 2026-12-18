@@ -9,7 +9,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Poppins:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="styles.css" />
+  <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
   <!-- ======================== NAVIGATION ======================== -->
@@ -1267,7 +1267,14 @@
                 </div>
                 <div>
                   <small>Phone &amp; WhatsApp</small>
-                  <strong>+92 345 5400414</strong>
+                  <strong>
+                    <a
+                      href="https://wa.me/923455400414?text=Hello%20Healers%20Institution%2C%20I%20would%20like%20to%20inquire%20about%20a%20consultation."
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      style="color: inherit; text-decoration: underline;"
+                    >+92 345 5400414</a>
+                  </strong>
                 </div>
               </div>
 
@@ -1357,7 +1364,7 @@
                       aria-expanded="false"
                       aria-controls="custom-calendar-popover"
                     >
-                      <span id="calendar-trigger-label" class="calendar-trigger-placeholder">Choose consultation date</span>
+                      <span id="calendar-trigger-label" class="calendar-trigger-placeholder">Choose date</span>
                       <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                         <rect x="3" y="4" width="18" height="18" rx="2"></rect>
                         <line x1="16" y1="2" x2="16" y2="6"></line>
@@ -1535,6 +1542,21 @@
       </div>
     </div>
   </footer>
+
+  <!-- Floating WhatsApp Chat Button -->
+  <a
+    href="https://wa.me/923455400414?text=Hello%20Healers%20Institution%2C%20I%20would%20like%20to%20inquire%20about%20a%20consultation."
+    target="_blank"
+    rel="noopener noreferrer"
+    class="whatsapp-float no-print"
+    aria-label="Chat with Healers Institution on WhatsApp"
+    title="Chat on WhatsApp (+92 345 5400414)"
+  >
+    <svg width="28" height="28" viewBox="0 0 32 32" fill="currentColor" aria-hidden="true">
+      <path d="M16.002 3C8.832 3 3 8.832 3 16c0 2.29.6 4.525 1.737 6.494L3 29l6.678-1.712A12.93 12.93 0 0 0 16.002 29C23.17 29 29 23.168 29 16S23.17 3 16.002 3zm0 23.62c-2.06 0-4.075-.556-5.828-1.608l-.418-.248-3.963 1.016 1.058-3.863-.273-.434A10.57 10.57 0 0 1 5.38 16c0-5.856 4.764-10.62 10.622-10.62 5.856 0 10.618 4.764 10.618 10.62 0 5.856-4.762 10.62-10.618 10.62zm5.826-7.953c-.32-.16-1.89-.932-2.183-1.04-.293-.106-.506-.16-.72.16-.213.32-.826 1.04-1.012 1.253-.187.213-.373.24-.693.08-.32-.16-1.35-.497-2.572-1.586-.95-.847-1.592-1.894-1.778-2.214-.187-.32-.02-.493.14-.652.144-.143.32-.373.48-.56.16-.186.213-.32.32-.533.106-.213.053-.4-.027-.56-.08-.16-.72-1.733-.986-2.373-.26-.623-.524-.539-.72-.549l-.613-.011c-.213 0-.56.08-.853.4-.293.32-1.12 1.093-1.12 2.666 0 1.573 1.146 3.093 1.306 3.306.16.213 2.256 3.446 5.466 4.832.764.33 1.36.527 1.825.675.766.244 1.464.21 2.016.127.615-.092 1.89-.773 2.156-1.52.266-.747.266-1.387.186-1.52-.08-.133-.293-.213-.613-.373z"/>
+    </svg>
+    <span class="whatsapp-tooltip">Chat on WhatsApp</span>
+  </a>
 
   <script src="https://cdn.jsdelivr.net/npm/sweetalert2@11"></script>
   <script src="./script.js"></script>

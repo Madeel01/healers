@@ -6,7 +6,7 @@ require("dotenv").config();
 const transporter = nodemailer.createTransport({
   host: process.env.SMTP_HOST,
   port: Number(process.env.SMTP_PORT || 465),
-  secure: true,
+  secure: Number(process.env.SMTP_PORT || 465) === 465,
   auth: {
     user: process.env.SMTP_USER,
     pass: process.env.SMTP_PASS,
@@ -28,7 +28,27 @@ const resolveHealersLogoPath = () => {
   return null;
 };
 
-const sendEmail = async ({ to, subject, html, attachments = [] }) => {
+// Auto-generate clean plain-text fallback from HTML (strongly improves inbox deliverability)
+const htmlToPlainText = (html = "") =>
+  String(html || "")
+    .replace(/<style[\s\S]*?<\/style>/gi, "")
+    .replace(/<script[\s\S]*?<\/script>/gi, "")
+    .replace(/<\/(p|div|tr|h1|h2|h3|h4|li|table)>/gi, "\n")
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<\/td>/gi, "  ")
+    .replace(/<[^>]+>/g, "")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&bull;/gi, "•")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
+    .replace(/[ \t]+\n/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+
+const sendEmail = async ({ to, subject, html, text, replyTo, attachments = [] }) => {
   try {
     console.log("📧 Sending email to:", to);
 
@@ -50,10 +70,17 @@ const sendEmail = async ({ to, subject, html, attachments = [] }) => {
       }
     }
 
+    const fromName = process.env.SMTP_FROM_NAME || "Healers Institution";
+    const fromEmail = process.env.SMTP_FROM_EMAIL || process.env.SMTP_USER;
+    const resolvedReplyTo =
+      replyTo || process.env.SMTP_REPLY_TO || "thehealerskpk@gmail.com";
+
     const info = await transporter.sendMail({
-      from: `"Healers Institution" <${process.env.SMTP_USER}>`,
+      from: `"${fromName}" <${fromEmail}>`,
+      replyTo: resolvedReplyTo,
       to,
       subject,
+      text: text || htmlToPlainText(html),
       html,
       ...(finalAttachments.length > 0 ? { attachments: finalAttachments } : {}),
     });
