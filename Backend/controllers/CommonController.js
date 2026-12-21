@@ -77,15 +77,27 @@ exports.getUsersByRole = async (req, res) => {
         specialty: { $exists: true, $ne: "" },
       }).select("specialty").lean();
 
-      const speciality = [...new Set(assignments.map((a) => String(a.specialty)))];
+      const speciality = [...new Set(assignments.map((a) => String(a.specialty || "").trim()).filter(Boolean))];
       const validSvcIds = speciality.filter((id) => mongoose.isValidObjectId(id));
-      const multiSvcs = validSvcIds.length
+      const labelSpecs = speciality.filter((id) => !mongoose.isValidObjectId(id));
+      const orConds = [];
+      if (validSvcIds.length) orConds.push({ _id: { $in: validSvcIds } });
+      if (labelSpecs.length) {
+        orConds.push({
+          label: {
+            $in: labelSpecs.map(
+              (lbl) => new RegExp(`^${lbl.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "i")
+            ),
+          },
+        });
+      }
+      const multiSvcs = orConds.length
         ? await Service.find({
-            _id: { $in: validSvcIds },
-            isActive: true,
+            isActive: { $ne: false },
             allowMultipleChildren: true,
+            $or: orConds,
           })
-            .select("_id")
+            .select("_id label")
             .lean()
         : [];
 
@@ -140,28 +152,58 @@ exports.getUsersByRole = async (req, res) => {
 
       const map = new Map();
       const allSvcIds = new Set();
+      const allLabels = new Set();
       for (const r of rows) {
         const key = String(r.therapistId);
-        const spec = String(r.specialty);
+        const spec = String(r.specialty || "").trim();
+        if (!spec) continue;
         if (!map.has(key)) map.set(key, new Set());
         map.get(key).add(spec);
         if (mongoose.isValidObjectId(spec)) allSvcIds.add(spec);
+        else allLabels.add(spec);
       }
 
-      const multiSvcs = allSvcIds.size
+      const orConds = [];
+      if (allSvcIds.size) orConds.push({ _id: { $in: [...allSvcIds] } });
+      if (allLabels.size) {
+        orConds.push({
+          label: {
+            $in: [...allLabels].map(
+              (lbl) => new RegExp(`^${lbl.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "i")
+            ),
+          },
+        });
+      }
+
+      const multiSvcs = orConds.length
         ? await Service.find({
-            _id: { $in: [...allSvcIds] },
-            isActive: true,
+            isActive: { $ne: false },
             allowMultipleChildren: true,
+            $or: orConds,
           })
-            .select("_id")
+            .select("_id label")
             .lean()
         : [];
-      const multiSet = new Set(multiSvcs.map((s) => String(s._id)));
+      const multiIdSet = new Set(multiSvcs.map((s) => String(s._id)));
+      const multiLabelToId = new Map(
+        multiSvcs
+          .filter((s) => s.label)
+          .map((s) => [String(s.label).trim().toLowerCase(), String(s._id)])
+      );
 
       responseData = users.map((u) => {
         const specs = [...(map.get(String(u._id)) || [])];
-        const multiIds = specs.filter((id) => multiSet.has(id));
+        const multiIds = [
+          ...new Set(
+            specs
+              .map((spec) =>
+                multiIdSet.has(spec)
+                  ? spec
+                  : multiLabelToId.get(spec.toLowerCase()) || null
+              )
+              .filter(Boolean)
+          ),
+        ];
         return {
           ...u,
           speciality: specs,

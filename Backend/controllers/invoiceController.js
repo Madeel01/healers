@@ -466,7 +466,7 @@ exports.getInvoices = async (req, res) => {
 
     const pageLimit = Math.min(
       Math.max(Math.floor(Number(limit)) || 5, 1),
-      50,
+      100,
     );
 
     const today = new Date();
@@ -1159,110 +1159,129 @@ exports.getInvoiceDashboardSummary = async (req, res) => {
       "Overdue",
     ];
 
-    const overdueResult = await Invoice.aggregate([
-      {
-        $match: {
-          status: { $in: activeStatuses },
-          dueDate: { $lt: today },
-          balanceDue: { $gt: 0 },
-        },
-      },
-      {
-        $group: {
-          _id: null,
-          totalAmount: {
-            $sum: "$balanceDue",
-          },
-          children: {
-            $addToSet: "$childId",
-          },
-          invoiceCount: {
-            $sum: 1,
+    const [
+      overdueResult,
+      unpaidResult,
+      revenueFromPayments,
+      totalBilledResult,
+      collectedResult,
+      cancelledResult,
+    ] = await Promise.all([
+      Invoice.aggregate([
+        {
+          $match: {
+            status: { $in: activeStatuses },
+            dueDate: { $lt: today },
+            balanceDue: { $gt: 0 },
           },
         },
-      },
-      {
-        $project: {
-          _id: 0,
-          totalAmount: 1,
-          invoiceCount: 1,
-          childrenCount: {
-            $size: "$children",
+        {
+          $group: {
+            _id: null,
+            totalAmount: { $sum: "$balanceDue" },
+            children: { $addToSet: "$childId" },
+            invoiceCount: { $sum: 1 },
           },
         },
-      },
-    ]);
-
-    const unpaidResult = await Invoice.aggregate([
-      {
-        $match: {
-          status: {
-            $nin: ["Draft", "Cancelled", "Paid"],
-          },
-          balanceDue: { $gt: 0 },
-        },
-      },
-      {
-        $group: {
-          _id: null,
-          totalAmount: {
-            $sum: "$balanceDue",
-          },
-          children: {
-            $addToSet: "$childId",
-          },
-          invoiceCount: {
-            $sum: 1,
+        {
+          $project: {
+            _id: 0,
+            totalAmount: 1,
+            invoiceCount: 1,
+            childrenCount: { $size: "$children" },
           },
         },
-      },
-      {
-        $project: {
-          _id: 0,
-          totalAmount: 1,
-          invoiceCount: 1,
-          childrenCount: {
-            $size: "$children",
+      ]),
+      Invoice.aggregate([
+        {
+          $match: {
+            status: { $nin: ["Draft", "Cancelled", "Paid"] },
+            balanceDue: { $gt: 0 },
           },
         },
-      },
-    ]);
-
-    const revenueFromPayments = await Invoice.aggregate([
-      {
-        $match: {
-          status: {
-            $nin: ["Draft", "Cancelled"],
+        {
+          $group: {
+            _id: null,
+            totalAmount: { $sum: "$balanceDue" },
+            children: { $addToSet: "$childId" },
+            invoiceCount: { $sum: 1 },
           },
         },
-      },
-      {
-        $unwind: "$payments",
-      },
-      {
-        $match: {
-          "payments.paidAt": {
-            $gte: fiscalYearStart,
-            $lt: fiscalYearEnd,
+        {
+          $project: {
+            _id: 0,
+            totalAmount: 1,
+            invoiceCount: 1,
+            childrenCount: { $size: "$children" },
           },
         },
-      },
-      {
-        $group: {
-          _id: null,
-          totalAmount: {
-            $sum: "$payments.amount",
-          },
-          paymentCount: {
-            $sum: 1,
+      ]),
+      Invoice.aggregate([
+        {
+          $match: {
+            status: { $nin: ["Draft", "Cancelled"] },
           },
         },
-      },
+        { $unwind: "$payments" },
+        {
+          $match: {
+            "payments.paidAt": {
+              $gte: fiscalYearStart,
+              $lt: fiscalYearEnd,
+            },
+          },
+        },
+        {
+          $group: {
+            _id: null,
+            totalAmount: { $sum: "$payments.amount" },
+            paymentCount: { $sum: 1 },
+          },
+        },
+      ]),
+      Invoice.aggregate([
+        { $match: { status: { $ne: "Draft" } } },
+        {
+          $group: {
+            _id: null,
+            totalAmount: { $sum: "$totalAmount" },
+            invoiceCount: { $sum: 1 },
+          },
+        },
+      ]),
+      Invoice.aggregate([
+        { $match: { status: { $nin: ["Draft", "Cancelled"] } } },
+        {
+          $group: {
+            _id: null,
+            totalAmount: { $sum: "$paidAmount" },
+            paidCount: {
+              $sum: { $cond: [{ $eq: ["$status", "Paid"] }, 1, 0] },
+            },
+            partialCount: {
+              $sum: { $cond: [{ $eq: ["$status", "Partially Paid"] }, 1, 0] },
+            },
+          },
+        },
+      ]),
+      Invoice.aggregate([
+        { $match: { status: "Cancelled" } },
+        {
+          $group: {
+            _id: null,
+            totalAmount: { $sum: "$totalAmount" },
+            invoiceCount: { $sum: 1 },
+          },
+        },
+      ]),
     ]);
 
     const overdue = overdueResult[0] || {};
     const unpaid = unpaidResult[0] || {};
     const revenue = revenueFromPayments[0] || {};
+    const totalBilled = totalBilledResult[0] || {};
+    const collected = collectedResult[0] || {};
+    const cancelled = cancelledResult[0] || {};
 
     const responseData = {
       overdueFees: {
@@ -1280,7 +1299,24 @@ exports.getInvoiceDashboardSummary = async (req, res) => {
       totalRevenue: {
         amount: revenue.totalAmount || 0,
         paymentCount: revenue.paymentCount || 0,
+        invoiceCount: collected.paidCount || 0,
         fiscalYear: now.getFullYear(),
+      },
+
+      totalBilled: {
+        amount: totalBilled.totalAmount || 0,
+        invoiceCount: totalBilled.invoiceCount || 0,
+      },
+
+      collectedFees: {
+        amount: collected.totalAmount || 0,
+        invoiceCount: collected.paidCount || 0,
+        partialCount: collected.partialCount || 0,
+      },
+
+      cancelledFees: {
+        amount: cancelled.totalAmount || 0,
+        invoiceCount: cancelled.invoiceCount || 0,
       },
     };
 

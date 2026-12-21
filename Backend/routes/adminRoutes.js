@@ -3,6 +3,7 @@ const router = express.Router();
 const { protect, checkRole } = require("../middleware/authMiddleware");
 const {
   getAdminOverview,
+  getAdminDashboard,
   getTherapistsUsers,
   createTherapist,
   updateTherapist,
@@ -132,6 +133,7 @@ router.post("/appointments/bulk-postpone", protect, requirePermission("schedulin
 
 router.get("/schedule", protect, requirePermission("scheduling"),getSessions);
 router.get("/overview", protect, checkRole("Admin", "Manager"), getAdminOverview);
+router.get("/dashboard", protect, checkRole("Admin", "Manager"), getAdminDashboard);
 router.get("/get_therapists", protect, getTherapistsUsers);
 router.get("/get_therapists_child", protect, assignTherapistsUsers);
 router.get("/users", protect, checkRole("Admin", "Manager"), getUsersByRole);

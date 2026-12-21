@@ -42,6 +42,7 @@ const { handlePerSessionAttendanceInvoice, hasPaidSessionInvoice } = require("..
 const { cleanGroupIds, validateGroupIds, replaceManagerGroups } = require("../utils/managerGroups");
 const { recordClinicGoalSuggestions } = require("../utils/goalSuggestionsService");
 const { buildAdminScheduledSessionEmail } = require("../utils/emailTemplates");
+const { getPermissionKeys } = require("../middleware/requirePermission");
 
 
 const PAST_DAYS = 365;
@@ -721,15 +722,25 @@ const therapistAllowsMultipleChildren = async (therapistId) => {
   const assignments = await TherapistAssignment.find({ therapistId })
     .select("specialty")
     .lean();
-  const serviceIds = assignments
-    .map((a) => String(a.specialty || ""))
-    .filter((id) => mongoose.isValidObjectId(id));
-  if (!serviceIds.length) return false;
+  const rawSpecs = assignments
+    .map((a) => String(a.specialty || "").trim())
+    .filter(Boolean);
+  if (!rawSpecs.length) return false;
+  const serviceIds = rawSpecs.filter((id) => mongoose.isValidObjectId(id));
+  const labelSpecs = rawSpecs.filter((id) => !mongoose.isValidObjectId(id));
+  const orConds = [];
+  if (serviceIds.length) orConds.push({ _id: { $in: serviceIds } });
+  if (labelSpecs.length) {
+    orConds.push({
+      label: { $in: labelSpecs.map((lbl) => new RegExp(`^${escapeRegex(lbl)}$`, "i")) },
+    });
+  }
+  if (!orConds.length) return false;
   return Boolean(
     await Service.exists({
-      _id: { $in: serviceIds },
-      isActive: true,
+      isActive: { $ne: false },
       allowMultipleChildren: true,
+      $or: orConds,
     })
   );
 };
@@ -768,6 +779,7 @@ const computeFreeSlots = async ({
   const childObjIds = children.map((id) => new mongoose.Types.ObjectId(id));
   const therapistObjId = new mongoose.Types.ObjectId(therapistId);
   const dayStart = utcMidnight(date);
+  const dayEnd = utcMidnight(addDays(date, 1));
   const [year, month] = date.split("-").map(Number);
 
   const [rules, rows, allowMulti] = await Promise.all([
@@ -782,7 +794,7 @@ const computeFreeSlots = async ({
                   {
                     appointments: {
                       $elemMatch: {
-                        date: dayStart,
+                        date: { $gte: dayStart, $lt: dayEnd },
                         "children.childId": { $in: childObjIds },
                       },
                     },
@@ -799,7 +811,12 @@ const computeFreeSlots = async ({
             $filter: {
               input: "$appointments",
               as: "a",
-              cond: { $eq: ["$$a.date", dayStart] },
+              cond: {
+                $and: [
+                  { $gte: ["$$a.date", dayStart] },
+                  { $lt: ["$$a.date", dayEnd] },
+                ],
+              },
             },
           },
         },
@@ -821,18 +838,21 @@ const computeFreeSlots = async ({
   ]);
 
   const therapistBusy = [];
-  const childBusy = [];
+  const childBusyByChild = new Map();
+  for (const cid of children) childBusyByChild.set(cid, []);
   for (const ap of rows) {
     if (INACTIVE_TYPES.includes(ap.sessionType)) continue;
+    const apCids = (ap.childIds || []).map(String);
     const item = {
       a: toMin(ap.startTime),
       b: toMin(ap.endTime),
       type: ap.type,
-      childrenCount: (ap.childIds || []).length,
+      childrenCount: apCids.length,
     };
-    const hasChild = (ap.childIds || []).some((c) => children.includes(String(c)));
     if (ap.mine) therapistBusy.push(item);
-    if (hasChild) childBusy.push(item);
+    for (const cid of children) {
+      if (apCids.includes(cid)) childBusyByChild.get(cid).push(item);
+    }
   }
 
   let nowMin = -1;
@@ -860,7 +880,10 @@ const computeFreeSlots = async ({
         if (a <= nowMin) continue;
         if (!insideClinic(a, b, st)) continue;
 
-        const childClashes = childBusy.some((x) => x.a < b && a < x.b);
+        const conflictingChildrenCount = children.filter((cid) =>
+          (childBusyByChild.get(cid) || []).some((x) => x.a < b && a < x.b)
+        ).length;
+        const allChildrenClash = children.length > 0 && conflictingChildrenCount === children.length;
         const exactShared = allowMulti
           ? therapistBusy.find((x) => x.type !== "batch" && x.a === a && x.b === b)
           : null;
@@ -869,7 +892,7 @@ const computeFreeSlots = async ({
           if (allowMulti && x.type !== "batch" && x.a === a && x.b === b) return false;
           return true;
         });
-        const isBusy = childClashes || therapistClashes;
+        const isBusy = therapistClashes || allChildrenClash;
         if (isBusy && !includeBooked) continue;
 
         seen.add(a);
@@ -877,6 +900,7 @@ const computeFreeSlots = async ({
           startTime: minutesToTime(a),
           endTime: minutesToTime(b),
           ...(includeBooked && { booked: isBusy }),
+          ...(!isBusy && conflictingChildrenCount > 0 ? { conflicts: conflictingChildrenCount } : {}),
           ...(exactShared && !isBusy ? { existingChildrenCount: exactShared.childrenCount } : {}),
         });
       }
@@ -1238,6 +1262,10 @@ const defaultPermissions = {
 exports.getAdminOverview = async (req, res) => {
   const userId = req.user.id || req.user._id;
   try {
+    const st = await loadScheduleSettings();
+    const today = todayKey(st.tz);
+    const [todayY, todayM] = today.split("-").map(Number);
+
     const [
       totalChild,
       therapistCount,
@@ -1248,6 +1276,7 @@ exports.getAdminOverview = async (req, res) => {
       unreadMessageCount,
       unreadComplaintCount,
       totalMessageCount,
+      todaySchedules,
     ] = await Promise.all([
       User.countDocuments({ role: "Child" }),
       User.countDocuments({ role: "Therapist" }),
@@ -1277,9 +1306,20 @@ exports.getAdminOverview = async (req, res) => {
         participants: userId,
         deletedFor: { $ne: userId },
       }),
+      Scheduling.find({ year: todayY, month: todayM })
+        .select("appointments.date appointments.sessionType")
+        .lean(),
     ]);
 
-    const sessionCount = 5;
+    let sessionCount = 0;
+    for (const sc of todaySchedules) {
+      for (const ap of sc.appointments || []) {
+        const dk = ap.date ? new Date(ap.date).toISOString().slice(0, 10) : null;
+        if (dk === today && !["cancel", "postponed"].includes(ap.sessionType)) {
+          sessionCount += 1;
+        }
+      }
+    }
 
     return res.status(200).json({
       success: true,
@@ -1311,7 +1351,7 @@ exports.getAllUsers = async (req, res) => {
   try {
     const { page = 1, limit = 10, search = "", role = "all", status = "all" } = req.query;
     const pageNum = Math.max(parseInt(page, 10) || 1, 1);
-    const limitNum = Math.min(parseInt(limit, 10) || 10, 50);
+    const limitNum = Math.min(parseInt(limit, 10) || 10, 100);
 
     const filter = {};
     if (ROLES.includes(role)) filter.role = role;
@@ -3447,50 +3487,114 @@ exports.getTherapistSchedule = async (req, res) => {
     const cutoff = addDays(today, -pastDays);
 
     const page = Math.max(parseInt(req.query.page, 10) || 1, 1);
-    const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 20, 1), 50);
+    const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 20, 1), 100);
     const section = ["upcoming", "past"].includes(req.query.section) ? req.query.section : null;
+    const typeFilter = ["batch", "custom"].includes(req.query.type) ? req.query.type : null;
+    const dateFilter = isValidDate(String(req.query.date || "")) ? String(req.query.date) : null;
+    const serviceIdFilter = String(req.query.serviceId || "").trim();
+    const searchFilter = String(req.query.search || "").trim().toLowerCase();
 
     const nowKey = `${today} ${pad2(Math.floor(nowMin / 60))}:${pad2(nowMin % 60)}`;
     const base = baseSessionStages(therapistId, st.tz);
 
     const fetchSection = async (sec, pg, fallbackSpec) => {
       const isUp = sec === "upcoming";
+      const matchStage = isUp
+        ? { "appointments.endKey": { $gt: nowKey } }
+        : {
+            "appointments.endKey": { $lte: nowKey },
+            "appointments.dateKey": { $gte: cutoff },
+          };
+      if (typeFilter) matchStage["appointments.type"] = typeFilter;
+      if (dateFilter) matchStage["appointments.dateKey"] = dateFilter;
 
-      const rows = await Scheduling.aggregate([
+      const needsPostFilter = Boolean(searchFilter || serviceIdFilter);
+
+      const pipeline = [
         ...base,
-        {
-          $match: isUp
-            ? { "appointments.endKey": { $gt: nowKey } }
-            : {
-                "appointments.endKey": { $lte: nowKey },
-                "appointments.dateKey": { $gte: cutoff },
-              },
-        },
+        { $match: matchStage },
         { $sort: { "appointments.dateKey": isUp ? 1 : -1, "appointments.startTime": isUp ? 1 : -1 } },
-        { $skip: (pg - 1) * limit },
-        { $limit: limit + 1 },
-        { $project: { appointments: 1 } },
-      ]);
+      ];
 
-      const hasMore = rows.length > limit;
-      const pageRows = rows.slice(0, limit);
+      if (!needsPostFilter) {
+        const [rows, countArr] = await Promise.all([
+          Scheduling.aggregate([
+            ...pipeline,
+            { $skip: (pg - 1) * limit },
+            { $limit: limit + 1 },
+            { $project: { appointments: 1 } },
+          ]),
+          Scheduling.aggregate([...pipeline, { $count: "n" }]),
+        ]);
 
-      await Scheduling.populate(pageRows, [
+        const totalCount = countArr[0]?.n || 0;
+        const hasMore = rows.length > limit;
+        const pageRows = rows.slice(0, limit);
+
+        await Scheduling.populate(pageRows, [
+          { path: "appointments.batchId", select: "batchName" },
+          { path: "appointments.batchAssignmentId", select: "speciality" },
+          { path: "appointments.children.childId", select: "fullName" },
+        ]);
+
+        const items = pageRows.map((r) =>
+          mapSession(r.appointments, { today, nowMin, therapistId, fallbackSpec })
+        );
+        return { items, hasMore, totalCount };
+      }
+
+      const allRows = await Scheduling.aggregate([...pipeline, { $project: { appointments: 1 } }]);
+      await Scheduling.populate(allRows, [
         { path: "appointments.batchId", select: "batchName" },
         { path: "appointments.batchAssignmentId", select: "speciality" },
         { path: "appointments.children.childId", select: "fullName" },
       ]);
 
-      const items = pageRows.map((r) =>
+      let mapped = allRows.map((r) =>
         mapSession(r.appointments, { today, nowMin, therapistId, fallbackSpec })
       );
-      return { items, hasMore };
+      if (serviceIdFilter) {
+        mapped = mapped.filter((it) => String(it.speciality || "") === serviceIdFilter);
+      }
+      if (searchFilter) {
+        mapped = mapped.filter((it) =>
+          [
+            therapist.fullName,
+            it.batchName || "",
+            ...(it.children || []).map((c) => c.fullName || ""),
+          ]
+            .join(" ")
+            .toLowerCase()
+            .includes(searchFilter)
+        );
+      }
+      const totalCount = mapped.length;
+      const start = (pg - 1) * limit;
+      return {
+        items: mapped.slice(start, start + limit),
+        hasMore: start + limit < totalCount,
+        totalCount,
+      };
     };
 
     if (section) {
       const assignments = await TherapistAssignment.find({ therapistId }, "specialty").lean();
-      const { items, hasMore } = await fetchSection(section, page, assignments[0]?.specialty);
-      return res.json({ success: true, data: { section, page, hasMore, items } });
+      const { items, hasMore, totalCount } = await fetchSection(
+        section,
+        page,
+        assignments[0]?.specialty
+      );
+      return res.json({
+        success: true,
+        data: {
+          section,
+          page,
+          hasMore,
+          totalCount,
+          therapist: { _id: therapist._id, fullName: therapist.fullName },
+          items,
+        },
+      });
     }
 
     const [availability, assignments, countRows, pastCountRows] = await Promise.all([
@@ -3561,20 +3665,48 @@ exports.getTherapistSchedule = async (req, res) => {
 exports.childUsers = async (req, res) => {
   try {
     const adminId = req.user.id || req.user._id;
-    const { page = 1, limit = 5, search = "", status = "active" } = req.query;
+    const {
+      page = 1,
+      limit = 5,
+      search = "",
+      status = "active",
+      packageFilter = "all",
+    } = req.query;
     const pageNum = Math.max(parseInt(page, 10) || 1, 1);
-    const limitNum = Math.min(parseInt(limit, 10) || 5, 50);
+    const limitNum = Math.min(parseInt(limit, 10) || 5, 100);
 
     const filter = { role: "Child" };
-    const q = search.trim();
+    const q = String(search || "").trim();
     if (q) {
-      filter.fullName = {
-        $regex: q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"),
-        $options: "i",
-      };
+      const rx = { $regex: escapeRegex(q), $options: "i" };
+      filter.$or = [
+        { fullName: rx },
+        { fatherName: rx },
+        { phone: rx },
+        { fatherCnic: rx },
+        { email: rx },
+      ];
     }
     if (status === "active") filter.isActive = true;
     else if (status === "inactive") filter.isActive = false;
+
+    const pkgMode = String(packageFilter || "all").toLowerCase();
+    if (pkgMode === "discounted") {
+      filter.packageId = { $ne: null };
+      filter.discountedPrice = { $gt: 0 };
+    } else if (pkgMode === "standard") {
+      filter.packageId = { $ne: null };
+      filter.$and = [
+        ...(filter.$and || []),
+        {
+          $or: [
+            { discountedPrice: null },
+            { discountedPrice: { $exists: false } },
+            { discountedPrice: { $lte: 0 } },
+          ],
+        },
+      ];
+    }
 
     const [totalCount, children] = await Promise.all([
       User.countDocuments(filter),
@@ -4318,16 +4450,39 @@ const getOnLeaveToday = async () => {
 exports.getLeaveRequests = async (req, res) => {
   try {
     const userId = req.user.id || req.user._id;
-    const { status = "pending", page = 1, limit = 10 } = req.query;
-    const pageNum = parseInt(page, 10);
-    const limitNum = parseInt(limit, 10);
+    const { status = "pending", page = 1, limit = 10, search = "", month = "" } = req.query;
+    const pageNum = Math.max(parseInt(page, 10) || 1, 1);
+    const limitNum = Math.min(Math.max(parseInt(limit, 10) || 10, 1), 100);
 
     const filter = {};
-    const tab = status.toLowerCase();
+    const tab = String(status || "pending").toLowerCase();
 
     if (tab === "pending") filter.status = "pending";
     else if (tab === "approved") filter.status = "approved";
     else if (tab === "rejected") filter.status = "rejected";
+
+    const cleanMonth = String(month || "").trim();
+    if (/^\d{4}-\d{2}$/.test(cleanMonth)) {
+      const [my, mm] = cleanMonth.split("-").map(Number);
+      const monthStart = new Date(Date.UTC(my, mm - 1, 1));
+      const monthEnd = new Date(Date.UTC(my, mm, 1));
+      filter.startDate = { $gte: monthStart, $lt: monthEnd };
+    }
+
+    const q = String(search || "").trim();
+    if (q) {
+      const rx = new RegExp(escapeRegex(q), "i");
+      const matchedUsers = await User.find({
+        $or: [{ fullName: rx }, { role: rx }],
+      })
+        .select("_id")
+        .lean();
+      filter.$or = [
+        { applicantId: { $in: matchedUsers.map((u) => u._id) } },
+        { leaveType: rx },
+        { reason: rx },
+      ];
+    }
 
     const totalCount = await LeaveRequest.countDocuments(filter);
 
@@ -4629,9 +4784,18 @@ exports.rejectLeaveRequest = async (req, res) => {
 exports.getStaffOnLeaveToday = async (req, res) => {
   try {
     const pageNum = Math.max(parseInt(req.query.page, 10) || 1, 1);
-    const limitNum = Math.max(parseInt(req.query.limit, 10) || 10, 1);
+    const limitNum = Math.min(Math.max(parseInt(req.query.limit, 10) || 10, 1), 100);
+    const q = String(req.query.search || "").trim().toLowerCase();
 
-    const all = await getOnLeaveToday();
+    let all = await getOnLeaveToday();
+    if (q) {
+      all = all.filter((d) =>
+        [d.applicantId?.fullName, d.applicantId?.role, d.leaveType, d.reason]
+          .join(" ")
+          .toLowerCase()
+          .includes(q)
+      );
+    }
     const start = (pageNum - 1) * limitNum;
     const data = all.slice(start, start + limitNum);
 
@@ -5821,7 +5985,7 @@ exports.getComplaints = async (req, res) => {
   try {
     const userId = req.user.id || req.user._id;
     const page = Math.max(parseInt(req.query.page, 10) || 1, 1);
-    const limit = Math.min(parseInt(req.query.limit, 10) || 5, 10);
+    const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 5, 1), 100);
     const { status, priority, role } = req.query;
     const search = (req.query.search || "").trim();
     
@@ -5896,17 +6060,37 @@ exports.getComplaints = async (req, res) => {
         },
       }
     );
+    const [allComplaintsTotal, highPriorityCount, unreadComplaintsAgg] = await Promise.all([
+      Complaint.countDocuments(),
+      Complaint.countDocuments({ status: "Pending", priority: "High" }),
+      Complaint.aggregate([
+        {
+          $match: {
+            messages: {
+              $elemMatch: {
+                senderRole: { $ne: "Admin" },
+                readByRecipient: false,
+              },
+            },
+          },
+        },
+        { $count: "n" },
+      ]),
+    ]);
     return res.status(200).json({
       success: true,
       data: list.map((c) => ({
         ...c,
         unreadCount: unreadMap.get(String(c._id)) || 0,
       })),
+      totalCount: total,
       hasMore: page * limit < total,
       stats: {
-        total: await Complaint.countDocuments(),
+        total: allComplaintsTotal,
         pending: pendingWeek,
         resolved: resolvedWeek,
+        highPriority: highPriorityCount,
+        unread: unreadComplaintsAgg[0]?.n || 0,
       },
     });
   } catch (error) {
@@ -7901,7 +8085,9 @@ exports.getSessions = async (req, res) => {
     const type = ["batch", "custom"].includes(req.query.type) ? req.query.type : "all";
     const search = String(req.query.search || "").trim().toLowerCase();
     const page = Math.max(parseInt(req.query.page, 10) || 1, 1);
-    const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 15, 1), 50);
+    const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 15, 1), 100);
+    const dateFilter = isValidDate(String(req.query.date || "")) ? String(req.query.date) : null;
+    const serviceIdFilter = String(req.query.serviceId || "").trim();
 
     const settings = await SystemSetting.findOne().lean();
     const tz = settings?.timezone || "Asia/Karachi";
@@ -8039,6 +8225,7 @@ exports.getSessions = async (req, res) => {
         if (type !== "all" && ap.type !== type) continue;
 
         const date = dateKeyOf(ap.date);
+        if (dateFilter && date !== dateFilter) continue;
         if ((rangeFrom && date < rangeFrom) || (rangeTo && date > rangeTo)) continue;
         const isPast = date < today || (date === today && toMin(ap.endTime) <= nowMin);
 
@@ -8047,6 +8234,10 @@ exports.getSessions = async (req, res) => {
 
         const isCustom = ap.type === "custom";
         const sessionType = ap.sessionType || "regular";
+        const itemSpeciality = isCustom
+          ? specialtyMap.get(therapistId) || null
+          : ap.batchAssignmentId?.speciality || null;
+        if (serviceIdFilter && String(itemSpeciality || "") !== serviceIdFilter) continue;
 
         const children = (ap.children || []).map((c) => ({
           childId: String(c.childId?._id || c.childId),
@@ -8074,9 +8265,7 @@ exports.getSessions = async (req, res) => {
           sessionType,
           batchId: ap.batchId?._id ? String(ap.batchId._id) : ap.batchId ? String(ap.batchId) : null,
           batchName,
-          speciality: isCustom
-                      ? specialtyMap.get(therapistId) || null
-                      : ap.batchAssignmentId?.speciality || null,
+          speciality: itemSpeciality,
           therapistId,
           therapistName,
           allowMultipleChildren: multiTherapistSet.has(therapistId),
@@ -8315,6 +8504,7 @@ exports.createChildCustomAppointment = async (req, res) => {
     }
 
     const d = utcMidnight(date);
+    const dNext = utcMidnight(addDays(date, 1));
 
     const year = d.getUTCFullYear();
     const month = d.getUTCMonth() + 1;
@@ -8370,7 +8560,7 @@ exports.createChildCustomAppointment = async (req, res) => {
       const childClash = await Scheduling.findOne({
         appointments: {
           $elemMatch: {
-            date: d,
+            date: { $gte: d, $lt: dNext },
             sessionType: { $nin: INACTIVE_TYPES },
             "children.childId": childObjectId,
             startTime: { $lt: endTime },
@@ -8419,7 +8609,7 @@ exports.createChildCustomAppointment = async (req, res) => {
             month,
             appointments: {
               $elemMatch: {
-                date: d,
+                date: { $gte: d, $lt: dNext },
                 startTime,
                 endTime,
                 type: { $ne: "batch" },
@@ -8450,7 +8640,7 @@ exports.createChildCustomAppointment = async (req, res) => {
             appointments: {
               $not: {
                 $elemMatch: {
-                  date: d,
+                  date: { $gte: d, $lt: dNext },
                   sessionType: { $nin: INACTIVE_TYPES },
                   startTime: { $lt: endTime },
                   endTime: { $gt: startTime },
@@ -8858,7 +9048,7 @@ exports.getAllPackages = async (req, res) => {
     const page = Math.max(parseInt(req.query.page, 10) || 1, 1);
     const limit = Math.min(
       Math.max(parseInt(req.query.limit, 10) || 5, 1),
-      50
+      100
     );
     const skip = (page - 1) * limit;
     
@@ -8874,6 +9064,15 @@ exports.getAllPackages = async (req, res) => {
       const conditions = [
         { name: { $regex: escapedSearch, $options: "i" } },
       ];
+
+      const matchedSvcs = await Service.find({
+        label: { $regex: escapedSearch, $options: "i" },
+      })
+        .select("_id")
+        .lean();
+      if (matchedSvcs.length) {
+        conditions.push({ serviceId: { $in: matchedSvcs.map((s) => s._id) } });
+      }
 
       const amount = Number(search);
 
@@ -9173,6 +9372,93 @@ const validateServiceIds = async (value, { allowInactive = false } = {}) => {
   return { ids };
 };
 
+const attachServiceMetrics = async (serviceDocs) => {
+  const shaped = serviceDocs.map(shapeService);
+  if (!shaped.length) {
+    return {
+      data: shaped,
+      stats: { totalTherapistsLinked: 0, totalWeeklySessions: 0 },
+    };
+  }
+
+  const serviceIdSet = new Set(shaped.map((s) => s.id));
+  const labelToId = new Map(shaped.map((s) => [String(s.label || "").toLowerCase(), s.id]));
+
+  const resolveSvcId = (raw) => {
+    if (!raw) return null;
+    const str = String(raw).trim();
+    if (serviceIdSet.has(str)) return str;
+    return labelToId.get(str.toLowerCase()) || null;
+  };
+
+  const st = await loadScheduleSettings();
+  const today = todayKey(st.tz);
+  const dow = new Date(`${today}T00:00:00.000Z`).getUTCDay();
+  const monOffset = (dow + 6) % 7;
+  const weekFrom = addDays(today, -monOffset);
+  const weekTo = addDays(weekFrom, 6);
+  const [fy, fm] = weekFrom.split("-").map(Number);
+  const [ty, tm] = weekTo.split("-").map(Number);
+  const monthPairs = [{ year: fy, month: fm }];
+  if (fy !== ty || fm !== tm) monthPairs.push({ year: ty, month: tm });
+
+  const [assignments, schedules] = await Promise.all([
+    TherapistAssignment.find({ specialty: { $exists: true, $ne: "" } })
+      .select("therapistId specialty")
+      .lean(),
+    Scheduling.find({ $or: monthPairs })
+      .select("therapistId appointments.date appointments.type appointments.sessionType appointments.batchAssignmentId")
+      .populate("appointments.batchAssignmentId", "speciality")
+      .lean(),
+  ]);
+
+  const therapistsByService = new Map();
+  const therapistPrimaryService = new Map();
+  const allLinkedTherapists = new Set();
+
+  for (const a of assignments) {
+    const svcId = resolveSvcId(a.specialty);
+    const tid = a.therapistId ? String(a.therapistId) : null;
+    if (!svcId || !tid) continue;
+    allLinkedTherapists.add(tid);
+    if (!therapistPrimaryService.has(tid)) therapistPrimaryService.set(tid, svcId);
+    if (!therapistsByService.has(svcId)) therapistsByService.set(svcId, new Set());
+    therapistsByService.get(svcId).add(tid);
+  }
+
+  const weeklyByService = new Map();
+  let totalWeeklySessions = 0;
+
+  for (const sc of schedules) {
+    const tid = sc.therapistId ? String(sc.therapistId) : null;
+    const fallbackSvcId = tid ? therapistPrimaryService.get(tid) : null;
+    for (const ap of sc.appointments || []) {
+      if (INACTIVE_TYPES.includes(ap.sessionType)) continue;
+      const d = dateKeyOf(ap.date);
+      if (!d || d < weekFrom || d > weekTo) continue;
+      const rawSpec = ap.type === "batch" ? ap.batchAssignmentId?.speciality : null;
+      const svcId = resolveSvcId(rawSpec) || fallbackSvcId;
+      if (!svcId) continue;
+      weeklyByService.set(svcId, (weeklyByService.get(svcId) || 0) + 1);
+      totalWeeklySessions += 1;
+    }
+  }
+
+  const data = shaped.map((s) => ({
+    ...s,
+    therapistCount: therapistsByService.get(s.id)?.size || 0,
+    weeklySessions: weeklyByService.get(s.id) || 0,
+  }));
+
+  return {
+    data,
+    stats: {
+      totalTherapistsLinked: allLinkedTherapists.size,
+      totalWeeklySessions,
+    },
+  };
+};
+
 exports.getServices = async (req, res) => {
   try {
     const { search = "", includeInactive, status, page, limit } = req.query;
@@ -9190,20 +9476,24 @@ exports.getServices = async (req, res) => {
 
     if (page === undefined) {
       const list = await query;
-      return res.status(200).json({ success: true, data: list.map(shapeService) });
+      const { data, stats } = await attachServiceMetrics(list);
+      return res.status(200).json({ success: true, data, stats });
     }
 
     const pageNum = Math.max(parseInt(page, 10) || 1, 1);
-    const limitNum = Math.min(Math.max(parseInt(limit, 10) || 10, 1), 50);
+    const limitNum = Math.min(Math.max(parseInt(limit, 10) || 10, 1), 100);
 
     const [totalCount, list] = await Promise.all([
       Service.countDocuments(filter),
       query.skip((pageNum - 1) * limitNum).limit(limitNum),
     ]);
 
+    const { data, stats } = await attachServiceMetrics(list);
+
     return res.status(200).json({
       success: true,
-      data: list.map(shapeService),
+      data,
+      stats,
       hasMore: pageNum * limitNum < totalCount,
       totalCount,
     });
@@ -9638,7 +9928,7 @@ const loadCustomBusy = async ({ therapistId, childId, childIds = [], from, to })
   const [fy] = from.split("-").map(Number);
   const [ty] = to.split("-").map(Number);
   const gte = utcMidnight(from);
-  const lte = utcMidnight(to);
+  const lt = utcMidnight(addDays(to, 1));
 
   const rows = await Scheduling.aggregate([
     {
@@ -9646,7 +9936,7 @@ const loadCustomBusy = async ({ therapistId, childId, childIds = [], from, to })
         $or: [
           { therapistId: tObj, year: { $gte: fy, $lte: ty } },
           ...(cObjs.length
-            ? [{ appointments: { $elemMatch: { date: { $gte: gte, $lte: lte }, "children.childId": { $in: cObjs } } } }]
+            ? [{ appointments: { $elemMatch: { date: { $gte: gte, $lt: lt }, "children.childId": { $in: cObjs } } } }]
             : []),
         ],
       },
@@ -9654,7 +9944,7 @@ const loadCustomBusy = async ({ therapistId, childId, childIds = [], from, to })
     { $unwind: "$appointments" },
     {
       $match: {
-        "appointments.date": { $gte: gte, $lte: lte },
+        "appointments.date": { $gte: gte, $lt: lt },
         "appointments.sessionType": { $nin: INACTIVE_TYPES },
       },
     },
@@ -9677,9 +9967,15 @@ const loadCustomBusy = async ({ therapistId, childId, childIds = [], from, to })
   for (const cid of targetIds) byChild.set(cid, []);
 
   for (const r of rows) {
-    const item = { date: dateKeyOf(r.date), a: toMin(r.startTime), b: toMin(r.endTime), type: r.type };
-    if (r.mine) therapist.push(item);
     const apCids = (r.childIds || []).map(String);
+    const item = {
+      date: dateKeyOf(r.date),
+      a: toMin(r.startTime),
+      b: toMin(r.endTime),
+      type: r.type,
+      childIds: apCids,
+    };
+    if (r.mine) therapist.push(item);
     let hitAny = false;
     for (const cid of targetIds) {
       if (apCids.includes(cid)) {
@@ -9794,14 +10090,25 @@ const analyzeCustomPlan = async (childId, body) => {
     );
     if (tHit) reasons.push(`${therapist.fullName} already has a session at ${rangeLabel(tHit)}.`);
 
+    const hasRuleOrTherapistConflict = reasons.length > 0;
+    const conflictingChildIds = [];
+
     for (const cid of targetChildIds) {
       const cHit = findHit(busy.byChild.get(cid) || [], s.date, a, b);
       if (cHit) {
+        conflictingChildIds.push(cid);
         reasons.push(`${childNameById.get(cid) || "Child"} already has a session at ${rangeLabel(cHit)}.`);
       }
     }
 
-    if (reasons.length) conflicts.push({ ...s, reasons });
+    if (reasons.length) {
+      conflicts.push({
+        ...s,
+        reasons,
+        conflictingChildIds,
+        hasRuleOrTherapistConflict,
+      });
+    }
   }
 
   planned.sort((x, y) => (x.date === y.date ? x.startTime.localeCompare(y.startTime) : x.date.localeCompare(y.date)));
@@ -9872,6 +10179,8 @@ exports.getChildCustomWeekOptions = async (req, res) => {
         const a = toMin(slot.startTime);
         const b = toMin(slot.endTime);
         let bad = 0;
+        let fullyBlocked = 0;
+        let maxSharedChildren = 0;
 
         for (const date of dates[day]) {
           const tClash = busy.therapist.some(
@@ -9881,16 +10190,38 @@ exports.getChildCustomWeekOptions = async (req, res) => {
               a < x.b &&
               !(allowMulti && x.type !== "batch" && x.a === a && x.b === b)
           );
-          if (onLeave(leaves, date)) bad++;
-          else if (!allowPast && date === today && a <= nowMin) bad++;
-          else if (!availableOnDate(rules, date, a, b, allowPast)) bad++;
-          else if (tClash || findHit(busy.child, date, a, b)) bad++;
+          if (allowMulti) {
+            const exact = busy.therapist.find(
+              (x) => x.date === date && x.type !== "batch" && x.a === a && x.b === b
+            );
+            if (exact?.childIds?.length) {
+              maxSharedChildren = Math.max(maxSharedChildren, exact.childIds.length);
+            }
+          }
+          const ruleBlocked =
+            onLeave(leaves, date) ||
+            (!allowPast && date === today && a <= nowMin) ||
+            !availableOnDate(rules, date, a, b, allowPast) ||
+            tClash;
+
+          if (ruleBlocked) {
+            bad++;
+            fullyBlocked++;
+          } else {
+            const anyChildClash = findHit(busy.child, date, a, b);
+            const allChildrenClash =
+              targetChildIds.length > 0 &&
+              targetChildIds.every((cid) => findHit(busy.byChild.get(cid) || [], date, a, b));
+            if (anyChildClash) bad++;
+            if (allChildrenClash) fullyBlocked++;
+          }
         }
 
         return {
           ...slot,
-          booked: dates[day].length > 0 && bad === dates[day].length,
+          booked: dates[day].length > 0 && fullyBlocked === dates[day].length,
           conflicts: bad,
+          existingChildrenCount: maxSharedChildren,
         };
       });
     }
@@ -9941,11 +10272,22 @@ exports.saveChildCustomSchedule = async (req, res) => {
     const targetChildIds = r.targetChildIds || [String(childId)];
     const allowMulti = Boolean(r.allowMulti);
 
-    // Sessions that clash, and the ones that are free
-    const conflictKeys = new Set(r.conflicts.map((c) => `${c.date}|${c.startTime}`));
-    const freeSessions = r.sessions.filter(
-      (s) => !conflictKeys.has(`${s.date}|${s.startTime}`)
-    );
+    // Sessions that clash, and per-session eligible children when skipConflicts is true
+    const conflictByKey = new Map(r.conflicts.map((c) => [`${c.date}|${c.startTime}`, c]));
+    const freeSessions = [];
+    for (const s of r.sessions) {
+      const conf = conflictByKey.get(`${s.date}|${s.startTime}`);
+      if (!conf) {
+        freeSessions.push({ ...s, eligibleChildIds: [...targetChildIds] });
+        continue;
+      }
+      if (!skipConflicts || conf.hasRuleOrTherapistConflict) continue;
+      const blockedSet = new Set(conf.conflictingChildIds || []);
+      const remainingChildIds = targetChildIds.filter((cid) => !blockedSet.has(cid));
+      if (remainingChildIds.length > 0) {
+        freeSessions.push({ ...s, eligibleChildIds: remainingChildIds });
+      }
+    }
 
     if (r.conflicts.length && !skipConflicts) {
       return res.status(409).json({
@@ -10171,7 +10513,7 @@ exports.saveChildCustomSchedule = async (req, res) => {
 
       const sortedDates = [...new Set(freeSessions.map((s) => s.date))].sort();
       const minDateUtc = utcMidnight(sortedDates[0]);
-      const maxDateUtc = utcMidnight(sortedDates[sortedDates.length - 1]);
+      const maxDateExclusiveUtc = utcMidnight(addDays(sortedDates[sortedDates.length - 1], 1));
 
       const monthPairs = [...new Set(freeSessions.map((s) => s.date.slice(0, 7)))].map((k) => {
         const [year, month] = k.split("-").map(Number);
@@ -10182,7 +10524,7 @@ exports.saveChildCustomSchedule = async (req, res) => {
         Scheduling.find({
           appointments: {
             $elemMatch: {
-              date: { $gte: minDateUtc, $lte: maxDateUtc },
+              date: { $gte: minDateUtc, $lt: maxDateExclusiveUtc },
               sessionType: { $nin: INACTIVE_TYPES },
               "children.childId": { $in: childObjectIds },
             },
@@ -10196,20 +10538,23 @@ exports.saveChildCustomSchedule = async (req, res) => {
           therapistId: therapistObjectId,
           $or: monthPairs,
         })
-          .select("_id year month appointments._id appointments.type appointments.date appointments.startTime appointments.endTime appointments.sessionType")
+          .select("_id year month appointments._id appointments.type appointments.date appointments.startTime appointments.endTime appointments.sessionType appointments.children.childId")
           .session(session)
           .lean(),
       ]);
 
-      const childBusyByDate = new Map();
+      const childBusyByChildAndDate = new Map();
       for (const doc of childDocs) {
         for (const ap of doc.appointments || []) {
           if (INACTIVE_TYPES.includes(ap.sessionType)) continue;
-          const hasAnyTarget = (ap.children || []).some((c) => childIdSet.has(String(c.childId)));
-          if (!hasAnyTarget) continue;
           const dk = new Date(ap.date).toISOString().slice(0, 10);
-          if (!childBusyByDate.has(dk)) childBusyByDate.set(dk, []);
-          childBusyByDate.get(dk).push({ startTime: ap.startTime, endTime: ap.endTime });
+          for (const c of ap.children || []) {
+            const cidStr = String(c.childId);
+            if (!childIdSet.has(cidStr)) continue;
+            const k = `${cidStr}|${dk}`;
+            if (!childBusyByChildAndDate.has(k)) childBusyByChildAndDate.set(k, []);
+            childBusyByChildAndDate.get(k).push({ startTime: ap.startTime, endTime: ap.endTime });
+          }
         }
       }
 
@@ -10225,6 +10570,7 @@ exports.saveChildCustomSchedule = async (req, res) => {
             exactSlotMap.set(`${dk}|${ap.startTime}|${ap.endTime}`, {
               scheduleDocId: doc._id,
               appointmentId: ap._id,
+              existingChildIds: new Set((ap.children || []).map((c) => String(c.childId))),
             });
           }
         }
@@ -10233,26 +10579,33 @@ exports.saveChildCustomSchedule = async (req, res) => {
       const overlaps = (list, startTime, endTime) =>
         (list || []).some((x) => x.startTime < endTime && x.endTime > startTime);
 
-      const childEntriesToInsert = resolvedPlans.map((plan) => ({
+      const toChildEntry = (plan) => ({
         childId: plan.childObjectId,
         attendance_status: "Pending",
         feeType: plan.appointmentFeeType || null,
         fee: plan.appointmentFeeType === "per-session" ? plan.fee : null,
         packageId: plan.appointmentFeeType === "per-month" ? (plan.finalPackageId || null) : null,
-      }));
+      });
 
       const byMonth = new Map();
       const mergeOps = [];
 
       for (const s of freeSessions) {
         const dk = s.date;
+        const allowedForSlot = new Set(s.eligibleChildIds || targetChildIds);
 
-        if (overlaps(childBusyByDate.get(dk), s.startTime, s.endTime)) {
-          if (skipConflicts) {
-            skippedInTransaction.push(s);
-            continue;
-          }
+        const plansForSession = resolvedPlans.filter(
+          (plan) =>
+            allowedForSlot.has(plan.childId) &&
+            !overlaps(childBusyByChildAndDate.get(`${plan.childId}|${dk}`), s.startTime, s.endTime)
+        );
+
+        if (!skipConflicts && plansForSession.length < resolvedPlans.length) {
           throw new Error("CHILD_TIME_CONFLICT");
+        }
+        if (plansForSession.length === 0) {
+          skippedInTransaction.push(s);
+          continue;
         }
 
         const exactKey = `${dk}|${s.startTime}|${s.endTime}`;
@@ -10274,10 +10627,23 @@ exports.saveChildCustomSchedule = async (req, res) => {
           throw new Error("THERAPIST_TIME_CONFLICT");
         }
 
-        if (!childBusyByDate.has(dk)) childBusyByDate.set(dk, []);
-        childBusyByDate.get(dk).push({ startTime: s.startTime, endTime: s.endTime });
-
         if (canMergeIntoExisting) {
+          const plansToMerge = plansForSession.filter(
+            (plan) => !existingExact.existingChildIds.has(plan.childId)
+          );
+          if (!plansToMerge.length) {
+            if (skipConflicts) {
+              skippedInTransaction.push(s);
+              continue;
+            }
+            throw new Error("CHILD_TIME_CONFLICT");
+          }
+          for (const plan of plansToMerge) {
+            existingExact.existingChildIds.add(plan.childId);
+            const ck = `${plan.childId}|${dk}`;
+            if (!childBusyByChildAndDate.has(ck)) childBusyByChildAndDate.set(ck, []);
+            childBusyByChildAndDate.get(ck).push({ startTime: s.startTime, endTime: s.endTime });
+          }
           mergeOps.push({
             updateOne: {
               filter: {
@@ -10286,7 +10652,7 @@ exports.saveChildCustomSchedule = async (req, res) => {
               },
               update: {
                 $push: {
-                  "appointments.$.children": { $each: childEntriesToInsert },
+                  "appointments.$.children": { $each: plansToMerge.map(toChildEntry) },
                 },
               },
             },
@@ -10295,12 +10661,19 @@ exports.saveChildCustomSchedule = async (req, res) => {
           continue;
         }
 
+        for (const plan of plansForSession) {
+          const ck = `${plan.childId}|${dk}`;
+          if (!childBusyByChildAndDate.has(ck)) childBusyByChildAndDate.set(ck, []);
+          childBusyByChildAndDate.get(ck).push({ startTime: s.startTime, endTime: s.endTime });
+        }
+
         if (!therapistBusyByDate.has(dk)) therapistBusyByDate.set(dk, []);
         therapistBusyByDate.get(dk).push({ startTime: s.startTime, endTime: s.endTime, type: "custom" });
 
         const monthKey = dk.slice(0, 7);
         if (!byMonth.has(monthKey)) byMonth.set(monthKey, []);
 
+        const primaryForSession = plansForSession[0] || firstPlan;
         byMonth.get(monthKey).push({
           _id: new mongoose.Types.ObjectId(),
           date: utcMidnight(dk),
@@ -10309,10 +10682,13 @@ exports.saveChildCustomSchedule = async (req, res) => {
           type: "custom",
           sessionType: "regular",
           session_status: "Upcoming",
-          feeType: firstPlan.appointmentFeeType || null,
-          fee: firstPlan.appointmentFeeType === "per-session" ? firstPlan.fee : null,
-          packageId: firstPlan.appointmentFeeType === "per-month" ? (firstPlan.finalPackageId || null) : null,
-          children: childEntriesToInsert,
+          feeType: primaryForSession.appointmentFeeType || null,
+          fee: primaryForSession.appointmentFeeType === "per-session" ? primaryForSession.fee : null,
+          packageId:
+            primaryForSession.appointmentFeeType === "per-month"
+              ? primaryForSession.finalPackageId || null
+              : null,
+          children: plansForSession.map(toChildEntry),
         });
 
         created.push(s);
@@ -10746,6 +11122,7 @@ const postponeCore = async ({
     }
 
     const d = utcMidnight(date);
+    const dNext = utcMidnight(addDays(date, 1));
     const year = d.getUTCFullYear();
     const month = d.getUTCMonth() + 1;
 
@@ -11024,7 +11401,9 @@ exports.getAdminAttendance = async (req, res) => {
       limit = 5,
       search = "",
       childId,
+      childIds: childIdsParam,
       therapistId,
+      therapistIds: therapistIdsParam,
       status = "all",
     } = req.query;
 
@@ -11075,7 +11454,7 @@ exports.getAdminAttendance = async (req, res) => {
     const selectedMonth = Number(selectedDate.slice(5, 7));
 
     const currentPage = Math.max(1, Number(page) || 1);
-    const pageLimit = Math.min(50, Math.max(1, Number(limit) || 5));
+    const pageLimit = Math.min(500, Math.max(1, Number(limit) || 5));
 
     if (
       (year !== undefined && Number(year) !== selectedYear) ||
@@ -11295,24 +11674,32 @@ exports.getAdminAttendance = async (req, res) => {
       }
     }
 
-    const filterChildId =
-      childId && mongoose.isValidObjectId(childId) ? String(childId) : null;
-    const filterTherapistId =
-      therapistId && mongoose.isValidObjectId(therapistId)
-        ? String(therapistId)
-        : null;
+    const parseValidIds = (single, multi) => {
+      const set = new Set();
+      if (single && mongoose.isValidObjectId(single)) set.add(String(single));
+      if (multi) {
+        const list = Array.isArray(multi) ? multi : String(multi).split(",");
+        list.forEach((id) => {
+          const clean = String(id || "").trim();
+          if (mongoose.isValidObjectId(clean)) set.add(clean);
+        });
+      }
+      return set;
+    };
+    const filterChildIdSet = parseValidIds(childId, childIdsParam);
+    const filterTherapistIdSet = parseValidIds(therapistId, therapistIdsParam);
     const searchTerm = String(search || "").trim().toLowerCase();
     let filteredData = data;
-    if (filterChildId) {
+    if (filterChildIdSet.size > 0) {
       filteredData = filteredData.filter((item) =>
         selectedType === "child"
-          ? String(item.childId) === filterChildId
-          : (item.childIds || []).includes(filterChildId)
+          ? filterChildIdSet.has(String(item.childId))
+          : (item.childIds || []).some((cid) => filterChildIdSet.has(String(cid)))
       );
     }
-    if (filterTherapistId) {
-      filteredData = filteredData.filter(
-        (item) => String(item.therapistId) === filterTherapistId
+    if (filterTherapistIdSet.size > 0) {
+      filteredData = filteredData.filter((item) =>
+        filterTherapistIdSet.has(String(item.therapistId))
       );
     }
     if (searchTerm) {
@@ -11357,13 +11744,19 @@ exports.getAdminAttendance = async (req, res) => {
 
     const statusFilter = String(status || "all").trim().toLowerCase();
     let statusFilteredData = filteredData;
-    if (["present", "absent", "pending"].includes(statusFilter)) {
+    if (["present", "absent", "pending", "cancel", "cancelled", "canceled", "postponed"].includes(statusFilter)) {
       statusFilteredData = filteredData.filter((item) => {
         const val =
           selectedType === "therapist"
             ? String(item.therapistAttendance || "pending").toLowerCase()
             : String(item.attendanceStatus || "pending").toLowerCase();
         if (statusFilter === "present") return val === "present" || val === "complete";
+        if (["cancel", "cancelled", "canceled"].includes(statusFilter)) {
+          return val === "cancel" || val === "cancelled" || val === "canceled";
+        }
+        if (statusFilter === "postponed") {
+          return val === "postponed" || val === "postpond";
+        }
         return val === statusFilter;
       });
     }
@@ -11885,4 +12278,798 @@ exports.rejectProgramRequest = async (req, res) => {
     });
   }
 };
+
+// ============================================================================
+// ADMIN WEB DASHBOARD (SINGLE AGGREGATED ENDPOINT)
+// ============================================================================
+const DASHBOARD_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const DASHBOARD_PERIODS = ["today", "week", "month", "quarter", "year"];
+
+const getTzDayBounds = (ymd, tz = "Asia/Karachi") => {
+  const probe = new Date(`${ymd}T12:00:00.000Z`);
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: tz,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  }).formatToParts(probe);
+  const pick = (type) => Number(parts.find((p) => p.type === type)?.value || 0);
+  const asUtc = Date.UTC(
+    pick("year"),
+    pick("month") - 1,
+    pick("day"),
+    pick("hour") % 24,
+    pick("minute"),
+    pick("second")
+  );
+  const offsetMs = asUtc - probe.getTime();
+  const start = new Date(Date.parse(`${ymd}T00:00:00.000Z`) - offsetMs);
+  const end = new Date(start.getTime() + DAY_MS - 1);
+  return { start, end };
+};
+
+const getDashboardPeriodRange = (period, todayYMD) => {
+  const [y, m] = todayYMD.split("-").map(Number);
+  if (period === "week") {
+    const dow = new Date(`${todayYMD}T00:00:00.000Z`).getUTCDay();
+    const monOffset = (dow + 6) % 7;
+    return [addCalendarDays(todayYMD, -monOffset), todayYMD];
+  }
+  if (period === "month") {
+    return [`${y}-${String(m).padStart(2, "0")}-01`, todayYMD];
+  }
+  if (period === "quarter") {
+    const qMonth = Math.floor((m - 1) / 3) * 3 + 1;
+    return [`${y}-${String(qMonth).padStart(2, "0")}-01`, todayYMD];
+  }
+  if (period === "year") {
+    return [`${y}-01-01`, todayYMD];
+  }
+  return [todayYMD, todayYMD];
+};
+
+const buildYearMonthPairs = (fromYMD, toYMD) => {
+  let [y, m] = fromYMD.split("-").map(Number);
+  const [toY, toM] = toYMD.split("-").map(Number);
+  const pairs = [];
+  while (y < toY || (y === toY && m <= toM)) {
+    pairs.push({ year: y, month: m });
+    m += 1;
+    if (m > 12) {
+      m = 1;
+      y += 1;
+    }
+  }
+  return pairs;
+};
+
+const mergeYearMonthPairs = (...lists) => {
+  const seen = new Set();
+  const out = [];
+  for (const list of lists) {
+    for (const p of list) {
+      const k = `${p.year}-${p.month}`;
+      if (seen.has(k)) continue;
+      seen.add(k);
+      out.push(p);
+    }
+  }
+  return out;
+};
+
+const buildDashboardChartPlan = (todayYMD, rawChartRange) => {
+  const [ty, tm] = todayYMD.split("-").map(Number);
+  const monthOptions = [];
+  for (let offset = 0; offset < 4; offset += 1) {
+    const d = new Date(Date.UTC(ty, tm - 1 - offset, 1));
+    const y = d.getUTCFullYear();
+    const m = d.getUTCMonth() + 1;
+    const ym = `${y}-${String(m).padStart(2, "0")}`;
+    monthOptions.push({
+      key: `month:${ym}`,
+      label: `${DASHBOARD_MONTHS[m - 1]} ${y}`,
+      year: y,
+      month: m,
+    });
+  }
+
+  const options = [
+    { key: "week", label: "This Week" },
+    { key: "15days", label: "Last 15 Days" },
+    ...monthOptions.map(({ key, label }) => ({ key, label })),
+  ];
+
+  const validKeys = new Set(options.map((o) => o.key));
+  const defaultKey = monthOptions[0].key;
+  const requested = String(rawChartRange || "").trim();
+  const activeKey = validKeys.has(requested) ? requested : defaultKey;
+
+  const buckets = [];
+  if (activeKey === "week") {
+    const dow = new Date(`${todayYMD}T00:00:00.000Z`).getUTCDay();
+    const monOffset = (dow + 6) % 7;
+    const monday = addCalendarDays(todayYMD, -monOffset);
+    const dayNames = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+    for (let i = 0; i < 7; i += 1) {
+      const d = addCalendarDays(monday, i);
+      const [, m, dd] = d.split("-");
+      buckets.push({
+        key: d,
+        from: d,
+        to: d,
+        dates: [d],
+        label: dayNames[i],
+        shortLabel: dayNames[i],
+        tooltipLabel: `${dayNames[i]}, ${dd} ${DASHBOARD_MONTHS[Number(m) - 1]}`,
+        isToday: d === todayYMD,
+      });
+    }
+  } else if (activeKey === "15days") {
+    for (let i = -14; i <= 0; i += 1) {
+      const d = addCalendarDays(todayYMD, i);
+      const [, m, dd] = d.split("-");
+      const dayNum = String(Number(dd));
+      buckets.push({
+        key: d,
+        from: d,
+        to: d,
+        dates: [d],
+        label: dayNum,
+        shortLabel: dayNum,
+        tooltipLabel: `${dd} ${DASHBOARD_MONTHS[Number(m) - 1]}`,
+        isToday: d === todayYMD,
+      });
+    }
+  } else {
+    const chosen = monthOptions.find((o) => o.key === activeKey) || monthOptions[0];
+    const { year: y, month: m } = chosen;
+    const daysInMonth = new Date(Date.UTC(y, m, 0)).getUTCDate();
+    const mm = String(m).padStart(2, "0");
+    const monName = DASHBOARD_MONTHS[m - 1];
+    for (let day = 1; day <= daysInMonth; day += 2) {
+      const endDay = Math.min(day + 1, daysInMonth);
+      const fromD = `${y}-${mm}-${String(day).padStart(2, "0")}`;
+      const toD = `${y}-${mm}-${String(endDay).padStart(2, "0")}`;
+      const dates = day === endDay ? [fromD] : [fromD, toD];
+      const lbl = day === endDay ? `${day}` : `${day}-${endDay}`;
+      buckets.push({
+        key: day === endDay ? fromD : `${fromD}..${toD}`,
+        from: fromD,
+        to: toD,
+        dates,
+        label: lbl,
+        shortLabel: lbl,
+        tooltipLabel:
+          day === endDay
+            ? `${String(day).padStart(2, "0")} ${monName}`
+            : `${String(day).padStart(2, "0")}–${String(endDay).padStart(2, "0")} ${monName}`,
+        isToday: dates.includes(todayYMD),
+      });
+    }
+  }
+
+  const from = buckets[0]?.from || todayYMD;
+  const to = buckets[buckets.length - 1]?.to || todayYMD;
+  return { activeKey, options, buckets, from, to };
+};
+
+const dashPct = (a, b) => (b > 0 ? Math.round((a / b) * 100) : 0);
+
+const summarizeDashboardRows = (rows) => {
+  let present = 0;
+  let absent = 0;
+  let cancelled = 0;
+  let postponed = 0;
+  for (const r of rows) {
+    const kind = String(r.sessionType || "regular").toLowerCase();
+    if (kind === "cancel" || kind === "cancelled" || kind === "canceled") {
+      cancelled += 1;
+      continue;
+    }
+    if (kind === "postponed") {
+      postponed += 1;
+      continue;
+    }
+    const att = String(r.attendanceStatus || "pending").toLowerCase();
+    if (att === "present") present += 1;
+    else if (att === "absent") absent += 1;
+  }
+  const total = rows.length;
+  const live = total - cancelled - postponed;
+  const completed = present + absent;
+  const pending = Math.max(0, live - completed);
+  return {
+    total,
+    live,
+    completed,
+    present,
+    absent,
+    pending,
+    cancelled,
+    postponed,
+    completionRate: dashPct(completed, live),
+    attendanceRate: dashPct(present, live),
+  };
+};
+
+const buildDashboardTherapyPlan = (todayYMD, rawTherapyRange) => {
+  const [ty, tm] = todayYMD.split("-").map(Number);
+  const monthOptions = [];
+  for (let offset = 0; offset < 4; offset += 1) {
+    const d = new Date(Date.UTC(ty, tm - 1 - offset, 1));
+    const y = d.getUTCFullYear();
+    const m = d.getUTCMonth() + 1;
+    const ym = `${y}-${String(m).padStart(2, "0")}`;
+    monthOptions.push({
+      key: `month:${ym}`,
+      label: `${DASHBOARD_MONTHS[m - 1]} ${y}`,
+      year: y,
+      month: m,
+    });
+  }
+
+  const options = [
+    { key: "week", label: "This Week" },
+    { key: "last_week", label: "Last Week" },
+    ...monthOptions.map(({ key, label }) => ({ key, label })),
+    { key: "fiscal_year", label: `Fiscal Year (${ty})` },
+  ];
+
+  const validKeys = new Set(options.map((o) => o.key));
+  const defaultKey = monthOptions[0].key;
+  const requested = String(rawTherapyRange || "").trim();
+  const activeKey = validKeys.has(requested) ? requested : defaultKey;
+
+  const dow = new Date(`${todayYMD}T00:00:00.000Z`).getUTCDay();
+  const monOffset = (dow + 6) % 7;
+  const thisMonday = addCalendarDays(todayYMD, -monOffset);
+
+  let from = todayYMD;
+  let to = todayYMD;
+  if (activeKey === "week") {
+    from = thisMonday;
+    to = addCalendarDays(thisMonday, 6);
+  } else if (activeKey === "last_week") {
+    from = addCalendarDays(thisMonday, -7);
+    to = addCalendarDays(thisMonday, -1);
+  } else if (activeKey === "fiscal_year") {
+    from = `${ty}-01-01`;
+    to = `${ty}-12-31`;
+  } else {
+    const chosen = monthOptions.find((o) => o.key === activeKey) || monthOptions[0];
+    const daysInMonth = new Date(Date.UTC(chosen.year, chosen.month, 0)).getUTCDate();
+    const mm = String(chosen.month).padStart(2, "0");
+    from = `${chosen.year}-${mm}-01`;
+    to = `${chosen.year}-${mm}-${String(daysInMonth).padStart(2, "0")}`;
+  }
+
+  return { activeKey, options, from, to };
+};
+
+const computeDashboardFeeSummary = async (periodStartUtc, periodEndUtc) => {
+  const now = new Date();
+  const activeStatuses = ["Pending", "Partially Paid", "Overdue"];
+  const rangeMatch =
+    periodStartUtc && periodEndUtc
+      ? { $gte: periodStartUtc, $lte: periodEndUtc }
+      : null;
+
+  const [overdueResult, unpaidResult, revenueFromPayments] = await Promise.all([
+    Invoice.aggregate([
+      {
+        $match: {
+          status: { $in: activeStatuses },
+          dueDate: { $lt: periodEndUtc || now },
+          ...(rangeMatch ? { invoiceDate: rangeMatch } : {}),
+          balanceDue: { $gt: 0 },
+        },
+      },
+      {
+        $group: {
+          _id: null,
+          totalAmount: { $sum: "$balanceDue" },
+          children: { $addToSet: "$childId" },
+          invoiceCount: { $sum: 1 },
+        },
+      },
+      {
+        $project: {
+          _id: 0,
+          totalAmount: 1,
+          invoiceCount: 1,
+          childrenCount: { $size: "$children" },
+        },
+      },
+    ]),
+    Invoice.aggregate([
+      {
+        $match: {
+          status: { $nin: ["Draft", "Cancelled", "Paid"] },
+          ...(rangeMatch ? { invoiceDate: rangeMatch } : {}),
+          balanceDue: { $gt: 0 },
+        },
+      },
+      {
+        $group: {
+          _id: null,
+          totalAmount: { $sum: "$balanceDue" },
+          children: { $addToSet: "$childId" },
+          invoiceCount: { $sum: 1 },
+        },
+      },
+      {
+        $project: {
+          _id: 0,
+          totalAmount: 1,
+          invoiceCount: 1,
+          childrenCount: { $size: "$children" },
+        },
+      },
+    ]),
+    Invoice.aggregate([
+      {
+        $match: {
+          status: { $nin: ["Draft", "Cancelled"] },
+        },
+      },
+      { $unwind: "$payments" },
+      {
+        $match: {
+          "payments.paidAt": rangeMatch || {
+            $gte: new Date(now.getFullYear(), 0, 1),
+            $lt: new Date(now.getFullYear() + 1, 0, 1),
+          },
+        },
+      },
+      {
+        $group: {
+          _id: null,
+          totalAmount: { $sum: "$payments.amount" },
+          paymentCount: { $sum: 1 },
+        },
+      },
+    ]),
+  ]);
+
+  const overdue = overdueResult[0] || {};
+  const unpaid = unpaidResult[0] || {};
+  const revenue = revenueFromPayments[0] || {};
+
+  return {
+    overdueFees: {
+      amount: overdue.totalAmount || 0,
+      childrenCount: overdue.childrenCount || 0,
+      invoiceCount: overdue.invoiceCount || 0,
+    },
+    unpaidFees: {
+      amount: unpaid.totalAmount || 0,
+      childrenCount: unpaid.childrenCount || 0,
+      invoiceCount: unpaid.invoiceCount || 0,
+    },
+    totalRevenue: {
+      amount: revenue.totalAmount || 0,
+      paymentCount: revenue.paymentCount || 0,
+      fiscalYear: now.getFullYear(),
+    },
+  };
+};
+
+exports.getAdminDashboard = async (req, res) => {
+  try {
+    const userId = req.user.id || req.user._id;
+    const rawPeriod = String(req.query.period || "today").toLowerCase();
+    const period = DASHBOARD_PERIODS.includes(rawPeriod) ? rawPeriod : "today";
+    const searchQuery = String(req.query.search || "").trim().toLowerCase();
+    const sessionsLimit = Math.min(Math.max(parseInt(req.query.sessionsLimit, 10) || 500, 10), 2000);
+
+    const [scheduleSettings, permKeys] = await Promise.all([
+      loadScheduleSettings(),
+      getPermissionKeys(req.user),
+    ]);
+    const tz = scheduleSettings?.tz || "Asia/Karachi";
+    const hasPerm = (key) => permKeys.includes("*") || permKeys.includes(key);
+
+    const todayYMD = todayKey(tz);
+    const [periodFrom, periodTo] = getDashboardPeriodRange(period, todayYMD);
+    const chartPlan = buildDashboardChartPlan(todayYMD, req.query.chartRange);
+    const therapyPlan = buildDashboardTherapyPlan(todayYMD, req.query.therapyRange);
+
+    const monthPairs = mergeYearMonthPairs(
+      buildYearMonthPairs(periodFrom, periodTo),
+      buildYearMonthPairs(chartPlan.from, chartPlan.to),
+      buildYearMonthPairs(therapyPlan.from, therapyPlan.to)
+    );
+    const { start: todayStartUtc, end: todayEndUtc } = getTzDayBounds(todayYMD, tz);
+    const { start: periodStartUtc } = getTzDayBounds(periodFrom, tz);
+    const { end: periodEndUtc } = getTzDayBounds(periodTo, tz);
+
+    const dateToChartBucketKey = new Map();
+    for (const b of chartPlan.buckets) {
+      for (const d of b.dates) dateToChartBucketKey.set(d, b.key);
+    }
+
+    const canViewInvoices = hasPerm("invoices");
+    const canViewLeaves = hasPerm("leaverequest");
+
+    const [
+      totalChild,
+      activeChild,
+      allTimeChild,
+      newChildrenToday,
+      therapistCount,
+      activeTherapistCount,
+      allTimeTherapist,
+      totalUsers,
+      leaveCount,
+      unseenFeedbackCount,
+      unreadNotificationCount,
+      unreadMessageCount,
+      unreadComplaintCount,
+      totalMessageCount,
+      periodLeaveApplicantIds,
+      feeSummary,
+      schedules,
+    ] = await Promise.all([
+      User.countDocuments({
+        role: "Child",
+        createdAt: { $gte: periodStartUtc, $lte: periodEndUtc },
+      }),
+      User.countDocuments({
+        role: "Child",
+        isActive: true,
+        createdAt: { $gte: periodStartUtc, $lte: periodEndUtc },
+      }),
+      User.countDocuments({ role: "Child" }),
+      User.countDocuments({
+        role: "Child",
+        createdAt: { $gte: todayStartUtc, $lte: todayEndUtc },
+      }),
+      User.countDocuments({
+        role: "Therapist",
+        createdAt: { $gte: periodStartUtc, $lte: periodEndUtc },
+      }),
+      User.countDocuments({
+        role: "Therapist",
+        isActive: true,
+        createdAt: { $gte: periodStartUtc, $lte: periodEndUtc },
+      }),
+      User.countDocuments({ role: "Therapist" }),
+      User.countDocuments({
+        createdAt: { $gte: periodStartUtc, $lte: periodEndUtc },
+      }),
+      LeaveRequest.countDocuments({
+        "isSeen.userId": { $ne: userId },
+        createdAt: { $gte: periodStartUtc, $lte: periodEndUtc },
+      }),
+      Feedback.countDocuments({
+        "isSeen.userId": { $ne: userId },
+        createdAt: { $gte: periodStartUtc, $lte: periodEndUtc },
+      }),
+      Notification.countDocuments({
+        createdBy: { $ne: userId },
+        "adminSeen.userId": { $ne: userId },
+        createdAt: { $gte: periodStartUtc, $lte: periodEndUtc },
+      }),
+      Message.countDocuments({
+        receiver: userId,
+        isSeen: false,
+        createdAt: { $gte: periodStartUtc, $lte: periodEndUtc },
+      }),
+      Complaint.countDocuments({
+        "isSeen.userId": { $ne: userId },
+        createdAt: { $gte: periodStartUtc, $lte: periodEndUtc },
+      }),
+      Conversation.countDocuments({
+        participants: userId,
+        deletedFor: { $ne: userId },
+        updatedAt: { $gte: periodStartUtc, $lte: periodEndUtc },
+      }),
+      canViewLeaves
+        ? LeaveRequest.distinct("applicantId", {
+            status: "approved",
+            startDate: { $lte: periodEndUtc },
+            endDate: { $gte: periodStartUtc },
+          })
+        : Promise.resolve([]),
+      canViewInvoices ? computeDashboardFeeSummary(periodStartUtc, periodEndUtc) : Promise.resolve(null),
+      monthPairs.length
+        ? Scheduling.find({ $or: monthPairs })
+            .select("_id therapistId year month appointments")
+            .lean()
+        : Promise.resolve([]),
+    ]);
+
+    // Collect relevant IDs strictly within period, today, chart range, or therapy range
+    const childIds = new Set();
+    const therapistIds = new Set();
+    const batchAssignmentIds = new Set();
+
+    for (const sc of schedules) {
+      if (sc.therapistId) therapistIds.add(String(sc.therapistId));
+      for (const ap of sc.appointments || []) {
+        const apDate = appointmentDateKey(ap.date);
+        if (!apDate) continue;
+        const inPeriod = apDate >= periodFrom && apDate <= periodTo;
+        const inChart = dateToChartBucketKey.has(apDate);
+        const inTherapy = apDate >= therapyPlan.from && apDate <= therapyPlan.to;
+        const isTodayRow = apDate === todayYMD;
+        if (!inPeriod && !inChart && !inTherapy && !isTodayRow) continue;
+        if (ap.batchAssignmentId) batchAssignmentIds.add(String(ap.batchAssignmentId));
+        for (const entry of ap.children || []) {
+          const cid = entry.childId?._id || entry.childId;
+          if (cid) childIds.add(String(cid));
+        }
+      }
+    }
+
+    const [childrenDocs, therapistDocs, therapistAssignments, batchAssignments] = await Promise.all([
+      childIds.size
+        ? User.find({ _id: { $in: [...childIds] }, isActive: true })
+            .select("_id fullName name")
+            .lean()
+        : Promise.resolve([]),
+      therapistIds.size
+        ? User.find({ _id: { $in: [...therapistIds] } })
+            .select("_id fullName name")
+            .lean()
+        : Promise.resolve([]),
+      therapistIds.size
+        ? TherapistAssignment.find({ therapistId: { $in: [...therapistIds] } })
+            .select("therapistId specialty childIds")
+            .lean()
+        : Promise.resolve([]),
+      batchAssignmentIds.size
+        ? BatchAssignment.find({ _id: { $in: [...batchAssignmentIds] } })
+            .select("_id speciality")
+            .lean()
+        : Promise.resolve([]),
+    ]);
+
+    // Resolve Service ObjectId labels if specialty stores a Service ID
+    const serviceIdSet = new Set();
+    const therapistPrimarySpec = new Map();
+    const therapistChildSpec = new Map();
+
+    for (const a of therapistAssignments) {
+      const tid = String(a.therapistId);
+      const spec = a.specialty ? String(a.specialty).trim() : "";
+      if (!spec) continue;
+      if (!therapistPrimarySpec.has(tid)) therapistPrimarySpec.set(tid, spec);
+      if (mongoose.isValidObjectId(spec)) serviceIdSet.add(spec);
+      for (const cid of a.childIds || []) {
+        therapistChildSpec.set(`${tid}:${String(cid)}`, spec);
+      }
+    }
+
+    const batchSpecMap = new Map();
+    for (const b of batchAssignments) {
+      const spec = b.speciality ? String(b.speciality).trim() : "";
+      if (!spec) continue;
+      batchSpecMap.set(String(b._id), spec);
+      if (mongoose.isValidObjectId(spec)) serviceIdSet.add(spec);
+    }
+
+    const serviceDocs = serviceIdSet.size
+      ? await Service.find({ _id: { $in: [...serviceIdSet] } })
+          .select("_id label")
+          .lean()
+      : [];
+    const serviceLabelMap = new Map(serviceDocs.map((s) => [String(s._id), s.label]));
+
+    const resolveSpecialty = (raw) => {
+      if (!raw) return "General";
+      const val = String(raw).trim();
+      if (!val) return "General";
+      if (serviceLabelMap.has(val)) return serviceLabelMap.get(val);
+      if (mongoose.isValidObjectId(val)) return "General";
+      return val;
+    };
+
+    const childMap = new Map(childrenDocs.map((c) => [String(c._id), c]));
+    const therapistMap = new Map(therapistDocs.map((t) => [String(t._id), t]));
+
+    const periodRows = [];
+    const todayRows = [];
+    const therapyRows = [];
+    const chartBuckets = new Map(chartPlan.buckets.map((b) => [b.key, []]));
+    const periodTherapists = new Set();
+
+    for (const sc of schedules) {
+      const tid = String(sc.therapistId || "");
+      const therapist = therapistMap.get(tid);
+      const therapistName = therapist?.fullName || therapist?.name || "Unknown Therapist";
+
+      for (const ap of sc.appointments || []) {
+        const apDate = appointmentDateKey(ap.date);
+        if (!apDate) continue;
+
+        const inPeriod = apDate >= periodFrom && apDate <= periodTo;
+        const chartBucketKey = dateToChartBucketKey.get(apDate);
+        const inChart = Boolean(chartBucketKey);
+        const inTherapy = apDate >= therapyPlan.from && apDate <= therapyPlan.to;
+        const isTodayRow = apDate === todayYMD;
+        if (!inPeriod && !inChart && !inTherapy && !isTodayRow) continue;
+
+        const sessionType = ap.sessionType || "regular";
+        const kind = String(sessionType).toLowerCase();
+        const isCancel = kind === "cancel" || kind === "cancelled" || kind === "canceled";
+        const isPostpone = kind === "postponed";
+        const batchSpec = ap.batchAssignmentId ? batchSpecMap.get(String(ap.batchAssignmentId)) : null;
+
+        for (const childEntry of ap.children || []) {
+          const cid = String(childEntry.childId?._id || childEntry.childId || "");
+          const child = childMap.get(cid);
+          if (!child) continue;
+
+          const attendanceStatus = isCancel
+            ? "cancel"
+            : isPostpone
+              ? "postponed"
+              : normalizeStatus(childEntry.attendance_status);
+
+          const status = isCancel
+            ? "Canceled"
+            : isPostpone
+              ? "Postponed"
+              : attendanceStatus === "Present"
+                ? "Present"
+                : attendanceStatus === "Absent"
+                  ? "Absent"
+                  : "Pending";
+
+          const rawSpec =
+            ap.type === "batch" && batchSpec
+              ? batchSpec
+              : therapistChildSpec.get(`${tid}:${cid}`) || therapistPrimarySpec.get(tid) || null;
+          const speciality = resolveSpecialty(rawSpec);
+
+          const row = {
+            appointmentId: String(ap._id),
+            childId: cid,
+            childName: child.fullName || child.name || "Unknown Child",
+            therapistId: tid,
+            therapistName,
+            speciality,
+            date: apDate,
+            startTime: ap.startTime || "",
+            endTime: ap.endTime || "",
+            sessionType,
+            attendanceStatus,
+            status,
+          };
+
+          if (inPeriod) {
+            periodRows.push(row);
+            if (therapistName) periodTherapists.add(therapistName);
+          }
+          if (isTodayRow) todayRows.push(row);
+          if (inChart) chartBuckets.get(chartBucketKey).push(row);
+          if (inTherapy) therapyRows.push(row);
+        }
+      }
+    }
+
+    const stats = {
+      ...summarizeDashboardRows(periodRows),
+      therapistsCount: periodTherapists.size,
+    };
+    const todayStats = summarizeDashboardRows(todayRows);
+
+    const chart = chartPlan.buckets.map((b) => {
+      const s = summarizeDashboardRows(chartBuckets.get(b.key) || []);
+      return {
+        key: b.key,
+        ymd: b.from,
+        from: b.from,
+        to: b.to,
+        day: b.shortLabel,
+        label: b.label,
+        tooltipLabel: b.tooltipLabel,
+        isToday: b.isToday,
+        loaded: true,
+        total: s.total,
+        live: s.live,
+        present: s.present,
+        absent: s.absent,
+        pending: s.pending,
+        cancelled: s.cancelled,
+        postponed: s.postponed,
+        completed: s.completionRate,
+        attendance: s.attendanceRate,
+      };
+    });
+
+    const therapyCountMap = new Map();
+    for (const r of therapyRows) {
+      const name = r.speciality || "General";
+      therapyCountMap.set(name, (therapyCountMap.get(name) || 0) + 1);
+    }
+    const therapyTypes = [...therapyCountMap.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 4)
+      .map(([name, count]) => ({
+        name,
+        count,
+        share: dashPct(count, therapyRows.length),
+      }));
+
+    // Sort sessions for the table (today: time asc; multi-day period: date desc, time asc)
+    let tableRows =
+      period === "today"
+        ? [...todayRows].sort((a, b) =>
+            String(a.startTime || "").localeCompare(String(b.startTime || ""))
+          )
+        : [...periodRows].sort(
+            (a, b) =>
+              b.date.localeCompare(a.date) ||
+              String(a.startTime || "").localeCompare(String(b.startTime || ""))
+          );
+
+    if (searchQuery) {
+      tableRows = tableRows.filter((r) =>
+        [r.childName, r.therapistName, r.speciality, r.status]
+          .join(" ")
+          .toLowerCase()
+          .includes(searchQuery)
+      );
+    }
+
+    const sessionsTotal = tableRows.length;
+    const sessionsTruncated = sessionsTotal > sessionsLimit;
+    const sessions = sessionsTruncated ? tableRows.slice(0, sessionsLimit) : tableRows;
+
+    return res.status(200).json({
+      success: true,
+      data: {
+        period,
+        range: {
+          from: periodFrom,
+          to: periodTo,
+          today: todayYMD,
+        },
+        overview: {
+          totalChild,
+          activeChild,
+          allTimeChild,
+          newChildrenToday,
+          therapistCount,
+          activeTherapistCount,
+          allTimeTherapist,
+          totalUsers,
+          leaveCount,
+          unseenFeedbackCount,
+          unreadNotificationCount,
+          unreadMessageCount,
+          unreadComplaintCount,
+          totalMessageCount,
+        },
+        onLeaveToday: periodLeaveApplicantIds.length,
+        feeSummary,
+        stats,
+        todayStats,
+        chartRange: chartPlan.activeKey,
+        chartOptions: chartPlan.options,
+        chart,
+        therapyRange: therapyPlan.activeKey,
+        therapyOptions: therapyPlan.options,
+        therapyTypes,
+        sessions,
+        sessionsTotal,
+        sessionsTruncated,
+      },
+    });
+  } catch (error) {
+    console.error("Error fetching admin dashboard:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Failed to fetch admin dashboard data.",
+      error: error.message,
+    });
+  }
+};
+
 
