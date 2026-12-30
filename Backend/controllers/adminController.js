@@ -1307,16 +1307,39 @@ exports.getAdminOverview = async (req, res) => {
         deletedFor: { $ne: userId },
       }),
       Scheduling.find({ year: todayY, month: todayM })
-        .select("appointments.date appointments.sessionType")
+        .select("appointments.date appointments.sessionType appointments.children.childId")
         .lean(),
     ]);
 
-    let sessionCount = 0;
+    const todayActiveAppointments = [];
+    const todayChildIdSet = new Set();
     for (const sc of todaySchedules) {
       for (const ap of sc.appointments || []) {
         const dk = ap.date ? new Date(ap.date).toISOString().slice(0, 10) : null;
-        if (dk === today && !["cancel", "postponed"].includes(ap.sessionType)) {
-          sessionCount += 1;
+        if (dk !== today) continue;
+        const kind = String(ap.sessionType || "regular").toLowerCase();
+        if (["cancel", "cancelled", "canceled", "postponed"].includes(kind)) continue;
+        todayActiveAppointments.push(ap);
+        for (const entry of ap.children || []) {
+          const cid = entry?.childId?._id || entry?.childId;
+          if (cid) todayChildIdSet.add(String(cid));
+        }
+      }
+    }
+
+    let sessionCount = 0;
+    if (todayChildIdSet.size) {
+      const activeTodayChildren = await User.find({
+        _id: { $in: [...todayChildIdSet] },
+        isActive: true,
+      })
+        .select("_id")
+        .lean();
+      const activeChildSet = new Set(activeTodayChildren.map((c) => String(c._id)));
+      for (const ap of todayActiveAppointments) {
+        for (const entry of ap.children || []) {
+          const cid = String(entry?.childId?._id || entry?.childId || "");
+          if (activeChildSet.has(cid)) sessionCount += 1;
         }
       }
     }
