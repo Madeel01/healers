@@ -424,7 +424,7 @@ exports.updateMyProfile = async (req, res) => {
     }
 
     await user.save();
-
+    console.log("Calleddddd");
     return res.status(200).json({
       success: true,
       message: "Profile updated successfully",

@@ -1695,8 +1695,7 @@ exports.bookPublicConsultation = async (req, res) => {
    SECURE CHATBOT INTEGRATION ENDPOINTS (Additive, Authenticated, Family-Scoped)
    ========================================================================== */
 
-const authenticateChatbotUser = async (req, res) => {
-  // 1. Optional server-to-server API key check (enforced whenever CHATBOT_API_KEY is configured)
+const verifyChatbotApiKey = (req, res) => {
   const expectedApiKey = process.env.CHATBOT_API_KEY;
   if (expectedApiKey && typeof expectedApiKey === "string" && expectedApiKey.trim()) {
     const providedKey = String(req.headers["x-chatbot-api-key"] || "");
@@ -1704,8 +1703,48 @@ const authenticateChatbotUser = async (req, res) => {
     const b = Buffer.from(expectedApiKey.trim());
     if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
       res.status(401).json({ success: false, message: "Unauthorized chatbot client." });
-      return null;
+      return false;
     }
+  }
+  return true;
+};
+
+const resolveAuthorizedChildId = async (authUser, requestedChildId, res) => {
+  const cleanRequested = typeof requestedChildId === "string" ? requestedChildId.trim() : "";
+  if (!cleanRequested) {
+    return String(authUser._id);
+  }
+  if (!mongoose.isValidObjectId(cleanRequested)) {
+    res.status(400).json({ success: false, message: "Invalid childId." });
+    return null;
+  }
+  if (cleanRequested === String(authUser._id)) {
+    return cleanRequested;
+  }
+  const cleanCnic = typeof authUser.fatherCnic === "string" ? authUser.fatherCnic.trim() : "";
+  if (!cleanCnic) {
+    res.status(403).json({ success: false, message: "Not authorized to access this child." });
+    return null;
+  }
+  const sibling = await User.findOne({
+    _id: cleanRequested,
+    fatherCnic: cleanCnic,
+    role: "Child",
+    isActive: true,
+  })
+    .select("_id")
+    .lean();
+  if (!sibling) {
+    res.status(403).json({ success: false, message: "Not authorized to access this child." });
+    return null;
+  }
+  return cleanRequested;
+};
+
+const authenticateChatbotUser = async (req, res) => {
+  // 1. Server-to-server API key check (enforced whenever CHATBOT_API_KEY is configured)
+  if (!verifyChatbotApiKey(req, res)) {
+    return null;
   }
 
   // 2. Required Healers user Bearer JWT
@@ -1933,5 +1972,395 @@ exports.getChatbotChildAppointments = async (req, res) => {
   } catch (error) {
     console.error("getChatbotChildAppointments error:", error?.message || "internal_error");
     return res.status(500).json({ success: false, message: "Unable to load child appointments." });
+  }
+};
+
+exports.registerChatbotChild = async (req, res) => {
+  try {
+    if (!verifyChatbotApiKey(req, res)) return;
+
+    const {
+      fullName,
+      fatherName,
+      fatherCnic,
+      email,
+      phone,
+      password,
+      passwordHash,
+      dateOfBirth,
+      gender,
+    } = req.body || {};
+
+    const cleanFullName = typeof fullName === "string" ? fullName.trim() : "";
+    const cleanFatherName = typeof fatherName === "string" ? fatherName.trim() : "";
+    const cleanEmail = typeof email === "string" ? email.trim().toLowerCase() : "";
+
+    if (!cleanFullName || !cleanFatherName || !cleanEmail || !fatherCnic || (!password && !passwordHash)) {
+      return res.status(400).json({
+        success: false,
+        message: "fullName, fatherName, fatherCnic, email, and password are required.",
+      });
+    }
+
+    if (!/^\S+@\S+\.\S+$/.test(cleanEmail)) {
+      return res.status(400).json({ success: false, message: "Enter a valid email address." });
+    }
+
+    const cnic = normalizeCnic(fatherCnic);
+    if (!cnic) {
+      return res.status(400).json({ success: false, message: "CNIC must be 13 digits." });
+    }
+
+    let normalizedPhone = "";
+    if (typeof phone === "string" && phone.trim()) {
+      const phoneTrimmed = phone.trim();
+      const phoneRegex = /^(03\d{9}|\+923\d{9})$/;
+      if (!phoneRegex.test(phoneTrimmed)) {
+        return res.status(400).json({
+          success: false,
+          message: "Phone number must be in 03011234567 or +923011234567 format.",
+        });
+      }
+      normalizedPhone = phoneTrimmed.startsWith("+92")
+        ? "0" + phoneTrimmed.slice(3)
+        : phoneTrimmed;
+    }
+
+    let dob = null;
+    if (dateOfBirth) {
+      dob = new Date(dateOfBirth);
+      if (isNaN(dob.getTime()) || dob > new Date()) {
+        return res.status(400).json({ success: false, message: "Enter a valid date of birth." });
+      }
+    }
+
+    let finalPasswordHash = "";
+    if (typeof passwordHash === "string" && /^\$2[aby]\$\d{2}\$.{53}$/.test(passwordHash.trim())) {
+      finalPasswordHash = passwordHash.trim();
+    } else if (typeof password === "string" && password.length >= 8) {
+      finalPasswordHash = await bcrypt.hash(password, 10);
+    } else {
+      return res.status(400).json({
+        success: false,
+        message: "Password must be at least 8 characters.",
+      });
+    }
+
+    const existingEmail = await User.findOne({ email: cleanEmail }).select("_id").lean();
+    if (existingEmail) {
+      return res.status(409).json({
+        success: false,
+        message: "An account with this email already exists.",
+      });
+    }
+
+    const existParent = await User.findOne({ fatherCnic: cnic, role: "Child" })
+      .select("fatherName")
+      .lean();
+    if (existParent && normalizeName(existParent.fatherName) !== normalizeName(cleanFatherName)) {
+      return res.status(409).json({
+        success: false,
+        message: "This parent CNIC already exists with a different parent name.",
+      });
+    }
+
+    const child = await User.create({
+      fullName: cleanFullName,
+      fatherName: cleanFatherName,
+      fatherCnic: cnic,
+      email: cleanEmail,
+      phone: normalizedPhone,
+      password: finalPasswordHash,
+      dateOfBirth: dob,
+      age: dob ? calcAge(dob) : null,
+      gender: gender === "Male" || gender === "Female" ? gender : null,
+      role: "Child",
+      agreeTerms: true,
+      isActive: true,
+    });
+
+    const token = jwt.sign(
+      { id: child._id, role: child.role },
+      process.env.JWT_SECRET,
+      { expiresIn: "7d" },
+    );
+
+    // Send non-blocking welcome email without exposing plaintext passwords
+    sendEmail({
+      to: child.email,
+      subject: "Welcome to Healers Institution",
+      html: `<div style="font-family: Arial, sans-serif; max-width: 600px; margin: auto; padding: 24px; color: #333;">
+        <h2 style="color: #005086;">Welcome to Healers Institution!</h2>
+        <p>Dear ${cleanFullName},</p>
+        <p>Your Healers account has been created successfully. You can now sign in with your registered email address.</p>
+        <p>Best regards,<br/>Healers Team</p>
+      </div>`,
+    }).catch((err) => console.error("registerChatbotChild welcome email error:", err?.message || err));
+
+    return res.status(201).json({
+      success: true,
+      message: "Child account created successfully.",
+      token,
+      user: {
+        _id: String(child._id),
+        fullName: child.fullName,
+        email: child.email,
+        phone: child.phone || "",
+        fatherName: child.fatherName,
+        fatherCnic: child.fatherCnic,
+        role: child.role,
+        isActive: Boolean(child.isActive),
+      },
+    });
+  } catch (error) {
+    console.error("registerChatbotChild error:", error?.message || "internal_error");
+    if (error.code === 11000) {
+      return res.status(409).json({
+        success: false,
+        message: "An account with this email already exists.",
+      });
+    }
+    return res.status(500).json({
+      success: false,
+      message: "Unable to create child account right now.",
+    });
+  }
+};
+
+exports.bookChatbotAppointment = async (req, res) => {
+  try {
+    const authUser = await authenticateChatbotUser(req, res);
+    if (!authUser) return;
+
+    const {
+      therapistId,
+      appointmentDate,
+      startTime,
+      endTime,
+      childId,
+      sessionMinutes,
+    } = req.body || {};
+
+    if (!therapistId || !mongoose.isValidObjectId(therapistId)) {
+      return res.status(400).json({ success: false, message: "Valid therapistId is required." });
+    }
+    if (!appointmentDate || !DATE_REGEX.test(String(appointmentDate).trim())) {
+      return res.status(400).json({ success: false, message: "appointmentDate must be YYYY-MM-DD." });
+    }
+    if (!startTime || !TIME_REGEX.test(String(startTime).trim())) {
+      return res.status(400).json({ success: false, message: "startTime must be HH:mm." });
+    }
+
+    const cleanDate = String(appointmentDate).trim();
+    const cleanStart = String(startTime).trim();
+    const today = todayKey("Asia/Karachi");
+    if (cleanDate < today) {
+      return res.status(400).json({ success: false, message: "Cannot book an appointment in the past." });
+    }
+
+    const targetChildId = await resolveAuthorizedChildId(authUser, childId, res);
+    if (!targetChildId) return;
+
+    const therapist = await User.findOne({
+      _id: therapistId,
+      role: "Therapist",
+      isActive: true,
+    })
+      .select("_id fullName")
+      .lean();
+    if (!therapist) {
+      return res.status(404).json({ success: false, message: "Therapist not found or inactive." });
+    }
+
+    let durationMin = Number(sessionMinutes) || 60;
+    let cleanEnd = "";
+    if (endTime && TIME_REGEX.test(String(endTime).trim())) {
+      cleanEnd = String(endTime).trim();
+      const diff = toMin(cleanEnd) - toMin(cleanStart);
+      if (diff <= 0 || diff > 180) {
+        return res.status(400).json({ success: false, message: "Invalid startTime/endTime range." });
+      }
+      durationMin = diff;
+    } else {
+      if (!SESSION_TIMES.includes(durationMin)) durationMin = 60;
+      cleanEnd = minutesToTime(toMin(cleanStart) + durationMin);
+    }
+
+    // Verify live slot availability against TherapistAvailability, LeaveRequest, and Scheduling
+    const freeCheck = await computeFreeSlots({
+      therapistId,
+      childIds: [targetChildId],
+      date: cleanDate,
+      minutes: durationMin,
+      step: durationMin,
+      includeBooked: false,
+    });
+
+    if (freeCheck.error) {
+      return res.status(400).json({ success: false, message: freeCheck.error });
+    }
+    if (freeCheck.onLeave) {
+      return res.status(409).json({ success: false, message: LEAVE_MSG });
+    }
+
+    const slotAvailable = (freeCheck.slots || []).some(
+      (s) => s.startTime === cleanStart && (!cleanEnd || s.endTime === cleanEnd)
+    );
+    if (!slotAvailable) {
+      return res.status(409).json({
+        success: false,
+        message: "This appointment slot is already booked or unavailable. Please choose another slot.",
+      });
+    }
+
+    const [yearStr, monthStr] = cleanDate.split("-");
+    const year = Number(yearStr);
+    const month = Number(monthStr);
+
+    let schedDoc = await Scheduling.findOne({ therapistId, year, month });
+    if (!schedDoc) {
+      schedDoc = new Scheduling({
+        therapistId,
+        year,
+        month,
+        appointments: [],
+      });
+    }
+
+    const newAppt = {
+      date: utcMidnight(cleanDate),
+      startTime: cleanStart,
+      endTime: cleanEnd,
+      type: "custom",
+      sessionType: "regular",
+      session_status: "Upcoming",
+      therapist_attendance: "pending",
+      children: [
+        {
+          childId: new mongoose.Types.ObjectId(targetChildId),
+          attendance_status: "Pending",
+        },
+      ],
+    };
+
+    schedDoc.appointments.push(newAppt);
+    await schedDoc.save();
+
+    const saved = schedDoc.appointments[schedDoc.appointments.length - 1];
+
+    return res.status(201).json({
+      success: true,
+      message: "Appointment booked successfully.",
+      data: {
+        id: String(saved._id),
+        therapistId: String(therapist._id),
+        doctor_name: therapist.fullName || "Therapist",
+        childId: targetChildId,
+        appointment_date: cleanDate,
+        start_time: saved.startTime,
+        end_time: saved.endTime,
+        session_type: saved.sessionType,
+        status: "booked",
+        source: "healers",
+      },
+    });
+  } catch (error) {
+    console.error("bookChatbotAppointment error:", error?.message || "internal_error");
+    if (error?.name === "ValidationError") {
+      return res.status(409).json({
+        success: false,
+        message: error.message || "Appointment slot conflict.",
+      });
+    }
+    return res.status(500).json({
+      success: false,
+      message: "Unable to book appointment right now.",
+    });
+  }
+};
+
+exports.cancelChatbotAppointment = async (req, res) => {
+  try {
+    const authUser = await authenticateChatbotUser(req, res);
+    if (!authUser) return;
+
+    const appointmentId = String(req.params.appointmentId || "").trim();
+    if (!mongoose.isValidObjectId(appointmentId)) {
+      return res.status(400).json({ success: false, message: "Invalid appointmentId." });
+    }
+
+    const schedDoc = await Scheduling.findOne({
+      "appointments._id": new mongoose.Types.ObjectId(appointmentId),
+    });
+    if (!schedDoc) {
+      return res.status(404).json({ success: false, message: "Appointment not found." });
+    }
+
+    const appt = schedDoc.appointments.id(appointmentId);
+    if (!appt) {
+      return res.status(404).json({ success: false, message: "Appointment not found." });
+    }
+
+    // Verify ownership: authenticated user OR sibling child with same fatherCnic
+    const allowedIds = new Set([String(authUser._id)]);
+    const cleanCnic = typeof authUser.fatherCnic === "string" ? authUser.fatherCnic.trim() : "";
+    if (cleanCnic) {
+      const siblings = await User.find({
+        fatherCnic: cleanCnic,
+        role: "Child",
+        isActive: true,
+      })
+        .select("_id")
+        .lean();
+      siblings.forEach((s) => allowedIds.add(String(s._id)));
+    }
+
+    const ownsAppointment = (appt.children || []).some((c) => allowedIds.has(String(c.childId)));
+    if (!ownsAppointment) {
+      return res.status(403).json({
+        success: false,
+        message: "You are not authorized to cancel this appointment.",
+      });
+    }
+
+    if (appt.sessionType === "cancel") {
+      return res.status(409).json({
+        success: false,
+        message: "This appointment is already cancelled.",
+      });
+    }
+    if (appt.session_status === "Completed") {
+      return res.status(409).json({
+        success: false,
+        message: "Completed appointments cannot be cancelled.",
+      });
+    }
+
+    appt.sessionType = "cancel";
+    appt.therapist_attendance = "cancel";
+    await schedDoc.save();
+
+    const therapist = await User.findById(schedDoc.therapistId).select("fullName").lean();
+
+    return res.status(200).json({
+      success: true,
+      message: "Appointment cancelled successfully.",
+      data: {
+        id: String(appt._id),
+        therapistId: String(schedDoc.therapistId),
+        doctor_name: therapist?.fullName || "Therapist",
+        appointment_date: appt.date ? dateKeyOf(appt.date) : "",
+        start_time: appt.startTime || "",
+        end_time: appt.endTime || "",
+        status: "cancelled",
+        source: "healers",
+      },
+    });
+  } catch (error) {
+    console.error("cancelChatbotAppointment error:", error?.message || "internal_error");
+    return res.status(500).json({
+      success: false,
+      message: "Unable to cancel appointment right now.",
+    });
   }
 };
