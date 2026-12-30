@@ -3,7 +3,7 @@
     "name": "Healers",
     "slug": "healers",
     "owner": "healers1",
-    "version": "1.0.2",
+    "version": "1.0.0",
     "orientation": "portrait",
     "icon": "./assets/ic_launcher_foreground.png",
     "userInterfaceStyle": "light",
